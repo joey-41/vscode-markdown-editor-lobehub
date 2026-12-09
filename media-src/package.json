@@ -1,21 +1,20 @@
 {
   "name": "lobehub-markdown-editor-webview",
   "private": true,
-  "version": "0.0.58",
+  "version": "0.1.0",
   "scripts": {
-    "build": "esbuild ./src/main.tsx --bundle --format=iife --platform=browser --sourcemap --minify --outfile=../media/dist/main.js --loader:.svg=file --loader:.png=file --loader:.jpg=file --loader:.jpeg=file --loader:.gif=file --loader:.webp=file --loader:.woff=file --loader:.woff2=file --loader:.ttf=file --define:process.env.NODE_ENV=\"'production'\""
+    "build": "node ./build.mjs",
+    "build:debug": "node ./build.mjs --debug",
+    "build:analyze": "node ./build.mjs --analyze"
   },
   "dependencies": {
-    "@lobehub/editor": "^3.16.1",
-    "@lobehub/fluent-emoji": "^4.1.0",
-    "@lobehub/icons": "^4.6.0",
-    "@lobehub/ui": "^4.11.5",
+    "@lobehub/editor": "^7.3.2",
+    "@lobehub/ui": "^6.29.6",
     "@types/js-yaml": "^4.0.9",
-    "antd": "^6.1.4",
     "js-yaml": "^4.3.2",
-    "lucide-react": "^0.563.0",
-    "mermaid": "^11.12.2",
-    "motion": "^12.24.3",
+    "lucide-react": "^1.26.0",
+    "mermaid": "^11.16.0",
+    "motion": "^13.0.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "remark": "^15.0.1"

@@ -1,6 +1,9 @@
 import { type IEditor, getHotkeyById, HotkeyEnum, INSERT_HEADING_COMMAND } from '@lobehub/editor';
-import { type ChatInputActionsProps, type EditorState } from '@lobehub/editor/react';
-import { FloatActions } from '@lobehub/editor/react';
+import {
+  type FloatActionsProps,
+  FloatActions,
+  useEditorState,
+} from '@lobehub/editor/react';
 import {
   BoldIcon,
   CodeXmlIcon,
@@ -21,14 +24,17 @@ import {
 import { memo, useMemo } from 'react';
 
 interface InlineToolbarProps {
-  editor?: IEditor;
-  editorState?: EditorState;
+  editor: IEditor;
   floating?: boolean;
   labels: Record<string, string>;
 }
 
-const InlineToolbar = memo<InlineToolbarProps>(({ editor, editorState, floating = true, labels }) => {
-  const items: ChatInputActionsProps['items'] = useMemo(() => {
+// Keep `useEditorState(editor)` isolated inside this memoized component so
+// selection/formatting changes never re-render the outer `EditorApp` tree.
+const InlineToolbar = memo<InlineToolbarProps>(({ editor, floating = true, labels }) => {
+  const editorState = useEditorState(editor);
+
+  const items: FloatActionsProps['items'] = useMemo(() => {
     if (!editorState) return [];
 
     const baseItems = [
@@ -64,13 +70,13 @@ const InlineToolbar = memo<InlineToolbarProps>(({ editor, editorState, floating 
         onClick: editorState.strikethrough,
         tooltipProps: { hotkey: getHotkeyById(HotkeyEnum.Strikethrough).keys },
       },
-      { type: 'divider' },
+      { type: 'divider' as const },
       !floating && {
         icon: Heading1Icon,
         key: 'h1',
         label: labels['slash.h1'] || 'Heading 1',
         onClick: () => {
-          if (editor) editor.dispatchCommand(INSERT_HEADING_COMMAND, { tag: 'h1' });
+          editor.dispatchCommand(INSERT_HEADING_COMMAND, { tag: 'h1' });
         },
       },
       !floating && {
@@ -78,7 +84,7 @@ const InlineToolbar = memo<InlineToolbarProps>(({ editor, editorState, floating 
         key: 'h2',
         label: labels['slash.h2'] || 'Heading 2',
         onClick: () => {
-          if (editor) editor.dispatchCommand(INSERT_HEADING_COMMAND, { tag: 'h2' });
+          editor.dispatchCommand(INSERT_HEADING_COMMAND, { tag: 'h2' });
         },
       },
       !floating && {
@@ -86,10 +92,10 @@ const InlineToolbar = memo<InlineToolbarProps>(({ editor, editorState, floating 
         key: 'h3',
         label: labels['slash.h3'] || 'Heading 3',
         onClick: () => {
-          if (editor) editor.dispatchCommand(INSERT_HEADING_COMMAND, { tag: 'h3' });
+          editor.dispatchCommand(INSERT_HEADING_COMMAND, { tag: 'h3' });
         },
       },
-      !floating && { type: 'divider' },
+      !floating && { type: 'divider' as const },
       {
         icon: ListIcon,
         key: 'bulletList',
@@ -110,7 +116,7 @@ const InlineToolbar = memo<InlineToolbarProps>(({ editor, editorState, floating 
         label: labels['typobar.taskList'] || 'Task list',
         onClick: editorState.checkList,
       },
-      { type: 'divider' },
+      { type: 'divider' as const },
       {
         active: editorState.isBlockquote,
         icon: MessageSquareQuote,
@@ -131,7 +137,7 @@ const InlineToolbar = memo<InlineToolbarProps>(({ editor, editorState, floating 
         label: labels['typobar.tex'] || 'TeX Formula',
         onClick: editorState.insertMath,
       },
-      { type: 'divider' },
+      { type: 'divider' as const },
       {
         active: editorState.isCode,
         icon: CodeXmlIcon,
@@ -148,7 +154,7 @@ const InlineToolbar = memo<InlineToolbarProps>(({ editor, editorState, floating 
       },
     ];
 
-    return baseItems.filter(Boolean) as ChatInputActionsProps['items'];
+    return baseItems.filter(Boolean) as FloatActionsProps['items'];
   }, [editor, editorState, floating, labels]);
 
   if (!editorState) return null;

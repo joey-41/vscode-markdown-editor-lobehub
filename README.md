@@ -11,7 +11,7 @@
   <a href="https://open-vsx.org/extension/joey-41/lobehub-markdown-editor">
     <img src="https://img.shields.io/open-vsx/dt/joey-41/lobehub-markdown-editor?color=green&label=Downloads" alt="Open VSX Downloads" />
   </a>
-  <a href="https://github.com/joey-41/vscode-markdown-editor-lobehub/blob/main/LICENSE.txt">
+  <a href="https://github.com/joey-41/vscode-markdown-editor-lobehub/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" />
   </a>
 </p>
@@ -83,14 +83,11 @@ Say goodbye to split-pane preview fatigue. LobeHub Markdown Editor brings an ele
 
 ### ⚙️ Settings
 
-Customize in VS Code `settings.json`:
+Search for `LobeHub Markdown Editor` in VS Code Settings:
 
-```json
-{
-  "lobehub-markdown-editor.useVscodeThemeColor": true,
-  "lobehub-markdown-editor.editorMaxWidth": 780
-}
-```
+- `lobehub-markdown-editor.editorMaxWidth` (default `780`, range `560–1200`): Content column max width in px.
+- `lobehub-markdown-editor.tocStyle` (default `"rail"`): Outline style — `"rail"` (right-edge hover outline rail) or `"sidebar"` (left sidebar).
+- `lobehub-markdown-editor.useVscodeThemeColor` (default `true`): Blend seamlessly with your active VS Code theme colors.
 
 ---
 
@@ -159,20 +156,14 @@ Customize in VS Code `settings.json`:
 
 ### ⚙️ 个性化配置
 
-在 VS Code `settings.json` 中支持以下个性化配置：
+在 VS Code 设置中搜索 `LobeHub Markdown Editor` 即可按需调整：
 
-```json
-{
-  // 是否自动使用 VS Code 当前主题颜色（推荐开启，视觉浑然一体）
-  "lobehub-markdown-editor.useVscodeThemeColor": true,
-
-  // 编辑器正文区域的最大宽度限制（px），默认 780，支持 560 ~ 1200
-  "lobehub-markdown-editor.editorMaxWidth": 780
-}
-```
+- `lobehub-markdown-editor.editorMaxWidth`（默认 `780`，范围 `560–1200`）：正文内容列最大宽度（px）。
+- `lobehub-markdown-editor.tocStyle`（默认 `"rail"`）：目录大纲样式，支持 `"rail"`（右侧极简线轨，悬停展开）或 `"sidebar"`（经典左侧目录栏）。
+- `lobehub-markdown-editor.useVscodeThemeColor`（默认 `true`）：自动跟随当前 VS Code 主题配色。
 
 ---
 
 ## License
 
-[MIT](LICENSE.txt)
+[MIT](LICENSE)

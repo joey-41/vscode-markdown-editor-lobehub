@@ -1,65 +1,84 @@
+import '@lobehub/ui/theme.css';
+import '@lobehub/ui/style.css';
+
 import {
+  INSERT_ALERT_COMMAND,
   INSERT_CHECK_LIST_COMMAND,
   INSERT_CODEMIRROR_COMMAND,
+  INSERT_COLLAPSIBLE_COMMAND,
+  INSERT_FOOTNOTE_COMMAND,
   INSERT_HEADING_COMMAND,
   INSERT_HORIZONTAL_RULE_COMMAND,
   INSERT_MATH_COMMAND,
   INSERT_ORDERED_LIST_COMMAND,
   INSERT_TABLE_COMMAND,
   INSERT_UNORDERED_LIST_COMMAND,
+  ReactAlertPlugin,
+  ReactBlockPlugin,
   ReactCodePlugin,
+  ReactCollapsiblePlugin,
+  ReactFootnotePlugin,
   ReactHRPlugin,
   ReactImagePlugin,
+  ReactLinkPlugin,
   ReactListPlugin,
   ReactLiteXmlPlugin,
   ReactMathPlugin,
   ReactTablePlugin,
   ReactToolbarPlugin,
+  ReactVirtualBlockPlugin,
   type IEditor,
 } from '@lobehub/editor';
-import { Editor, EditorProvider, useEditor, useEditorState } from '@lobehub/editor/react';
-import { ConfigProvider, Text as LobeText, ThemeProvider } from '@lobehub/ui';
-import { $isTableNode, $isTableRowNode, setScrollableTablesActive } from '@lexical/table';
-import {
-  $getNodeByKey,
-  $getRoot,
-  $isElementNode,
-  HISTORIC_TAG,
-  HISTORY_MERGE_TAG,
-  REDO_COMMAND,
-  SELECT_ALL_COMMAND,
-  UNDO_COMMAND,
-} from 'lexical';
+import { Editor, EditorProvider, useEditor } from '@lobehub/editor/react';
+import { ConfigProvider, Text as LobeText, ThemeScope, setLobeTheme } from '@lobehub/ui';
+import { REDO_COMMAND, SELECT_ALL_COMMAND, UNDO_COMMAND } from 'lexical';
 import { JSON_SCHEMA, load as loadYaml } from 'js-yaml';
 import { remark } from 'remark';
 import {
   ChevronDownIcon,
+  ChevronRightSquareIcon,
   ChevronUpIcon,
+  CodeXmlIcon,
   Heading1Icon,
   Heading2Icon,
   Heading3Icon,
+  InfoIcon,
   ListIcon,
   ListOrderedIcon,
-  SearchIcon,
   ListTodoIcon,
   MinusIcon,
+  PanelLeftIcon,
+  SearchIcon,
   SigmaIcon,
   SquareDashedBottomCodeIcon,
+  SuperscriptIcon,
   Table2Icon,
   XIcon,
 } from 'lucide-react';
 import * as motion from 'motion/react-m';
-import React, { Component, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Component,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { createRoot } from 'react-dom/client';
 
-import markdownFileIcon from './assets/file.png';
-import markdownFileWhiteIcon from './assets/file-white.png';
-import tocToggleIcon from './assets/align-text-justify-svgrepo-com.svg';
-import CustomLinkPlugin from './CustomLinkPlugin';
 import { collectSelectionText, installClipboardBridge, isCodeSelectionTarget } from './clipboard';
+import {
+  buildLeadingHtmlPrefix,
+  sanitizeGitHubHtml,
+  splitLeadingHtmlHeader,
+} from './htmlHeader';
 import InlineToolbar from './InlineToolbar';
 import { enEditorLocale, getEditorLocale } from './locale';
-import ReactMermaidCodemirrorPlugin from './MermaidCodemirrorPlugin';
+import ReactMermaidCodemirrorPlugin, {
+  EditorThemeContext,
+  type EditorThemeType,
+} from './MermaidCodemirrorPlugin';
 
 import './main.css';
 
@@ -73,7 +92,14 @@ declare global {
   }
 }
 
-type ThemeType = 'light' | 'dark';
+type ThemeType = EditorThemeType;
+type TocStyle = 'rail' | 'sidebar';
+
+interface EditorOptions {
+  editorMaxWidth?: number;
+  tocStyle?: TocStyle;
+  useVscodeThemeColor?: boolean;
+}
 
 type HostMessage =
   | {
@@ -84,12 +110,13 @@ type HostMessage =
         filePath: string;
         relativePath: string;
       };
-      options?: {
-        editorMaxWidth: number;
-        useVscodeThemeColor: boolean;
-      };
+      options?: EditorOptions;
       theme?: ThemeType;
       type?: 'init' | 'update';
+    }
+  | {
+      command: 'config';
+      options?: EditorOptions;
     }
   | {
       command: 'theme';
@@ -128,8 +155,6 @@ const FRONTMATTER_PATTERN = /^---[^\S\n]*\r?\n(?:[ \t]*[^\s][^\n]*\r?\n)*?[ \t]*
 
 interface FrontMatterSplit {
   body: string;
-  // Verbatim block including delimiters and its trailing line break (if any),
-  // so `frontMatter + body` always reproduces the original document exactly.
   frontMatter: string | null;
   frontMatterText: string;
 }
@@ -153,13 +178,11 @@ const joinFrontMatter = (frontMatter: string | null, body: string): string =>
 
 const buildFrontMatterBlock = (text: string): string => `---\n${text.replace(/\r?\n+$/, '')}\n---\n`;
 
-// The editor's markdown parser cannot handle raw HTML blocks: an unclosed HTML
-// tag falls through to a raw text node at the document root, which Lexical
-// rejects ("rootNode.splice: Only element or decorator nodes can be inserted
-// to the root node") and the whole document silently fails to open. Convert
-// top-level HTML blocks into fenced code blocks so they stay visible and
-// editable while parsing safely. Documents without HTML are returned
-// byte-for-byte unchanged.
+const hasLeadingH1Heading = (markdownBody: string): boolean => /^\s*#\s+\S/.test(markdownBody);
+
+// Convert unsupported top-level raw HTML blocks into fenced html blocks so
+// Lexical never throws on root-level text fallthrough. Preserve `<details>`
+// blocks because ReactCollapsiblePlugin handles them natively.
 const sanitizeHtmlBlocksForParser = (markdown: string): string => {
   if (!markdown.includes('<')) return markdown;
 
@@ -171,10 +194,20 @@ const sanitizeHtmlBlocksForParser = (markdown: string): string => {
   }
 
   const htmlNodes = (tree.children ?? []).filter(
-    (node): node is typeof node & { position: { start: { offset: number }; end: { offset: number } } } =>
-      node.type === 'html' &&
-      node.position?.start?.offset != null &&
-      node.position?.end?.offset != null,
+    (node): node is typeof node & { position: { start: { offset: number }; end: { offset: number } }; value: string } => {
+      if (
+        node.type !== 'html' ||
+        node.position?.start?.offset == null ||
+        node.position?.end?.offset == null
+      ) {
+        return false;
+      }
+      const value = typeof (node as any).value === 'string' ? (node as any).value.trim() : '';
+      if (/^<\/?(details|summary)(\s|>|$)/i.test(value)) {
+        return false;
+      }
+      return true;
+    },
   );
   if (htmlNodes.length === 0) return markdown;
 
@@ -213,8 +246,6 @@ const parseFrontMatterData = (text: string): FrontMatterParseResult => {
   }
 };
 
-// Renders front matter values the way GitHub does: scalars as text,
-// arrays as bullet lists, nested mappings as nested tables.
 const FrontMatterValue = ({ value }: { value: unknown }) => {
   if (value === null || value === undefined || value === '') {
     return null;
@@ -278,22 +309,26 @@ const createRequestId = () =>
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
-const resolveWebviewAssetUrl = (assetPath: string): string => {
-  if (
-    /^(data:|blob:|https?:|vscode-webview-resource:|vscode-file:|\/)/i.test(assetPath)
-  ) {
-    return assetPath;
-  }
-
-  const scriptElement = Array.from(document.querySelectorAll('script[src]')).find((element) =>
-    element.getAttribute('src')?.includes('main.js'),
-  );
-
-  const scriptSrc = scriptElement?.getAttribute('src');
-  if (!scriptSrc) return assetPath;
-
-  return new URL(assetPath, scriptSrc).toString();
-};
+// Crisp inline SVG Markdown badge (replaces separate light/dark PNG files and
+// automatically follows currentColor in light, dark, and high-contrast themes).
+const MarkdownBadgeIcon = () => (
+  <svg
+    aria-hidden="true"
+    className="editor-doc-title-icon-svg"
+    fill="none"
+    viewBox="0 0 28 22"
+    xmlns="http://www.w3.org/2000/svg"
+  >
+    <rect fill="currentColor" height="22" rx="6" width="28" />
+    <path
+      d="M5.5 15.5V6.5L9.5 10.75L13.5 6.5V15.5M20 6.5V15M20 15L17 12M20 15L23 12"
+      stroke="var(--page-bg, #ffffff)"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="2.1"
+    />
+  </svg>
+);
 
 interface EditorAppProps {
   onThemeChange: (theme: ThemeType) => void;
@@ -322,12 +357,6 @@ const isSameToc = (a: TocItem[], b: TocItem[]) => {
   }
   return true;
 };
-
-interface TableDimensionsSnapshot {
-  colWidths?: number[];
-  rowHeights: Record<string, number | undefined>;
-  structureSignature: string;
-}
 
 interface SearchTextSegment {
   end: number;
@@ -362,7 +391,6 @@ const getSearchSeedFromTarget = (target: HTMLElement | null) => {
   if (!normalized || normalized.length > 200) {
     return undefined;
   }
-
   return normalized;
 };
 
@@ -378,23 +406,47 @@ const escapeSelectorValue = (value: string) => {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
     return CSS.escape(value);
   }
-
   return value.replace(/(["\\#.;?+*~':!^$\[\]()=>|/@])/g, '\\$1');
+};
+
+const createHeadingAnchorValue = (text: string) =>
+  text
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{Letter}\p{Number}\s-]/gu, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+
+const createHeadingAnchorId = (text: string, counts: Map<string, number>) => {
+  const base = createHeadingAnchorValue(text) || 'section';
+  const nextCount = counts.get(base) ?? 0;
+  counts.set(base, nextCount + 1);
+  return nextCount === 0 ? base : `${base}-${nextCount}`;
 };
 
 const findHashTarget = (href: string) => {
   const rawHash = href.startsWith('#') ? href.slice(1) : href;
   if (!rawHash) return null;
 
-  const decodedHash = decodeURIComponent(rawHash);
+  let decodedHash = rawHash;
+  try {
+    decodedHash = decodeURIComponent(rawHash);
+  } catch {
+    // keep raw hash
+  }
+
   const candidates = Array.from(
     new Set([rawHash, decodedHash, createHeadingAnchorValue(rawHash), createHeadingAnchorValue(decodedHash)]),
   ).filter(Boolean);
+
   for (const candidate of candidates) {
     const byId = document.getElementById(candidate);
     if (byId) return byId;
 
-    const selector = '[name="' + escapeSelectorValue(candidate) + '"]';
+    const selector = `[name="${escapeSelectorValue(candidate)}"]`;
     const byName = document.querySelector<HTMLElement>(selector);
     if (byName) return byName;
   }
@@ -467,7 +519,6 @@ const findSearchSegmentIndex = (segments: SearchTextSegment[], offset: number) =
       return index;
     }
   }
-
   return Math.max(segments.length - 1, 0);
 };
 
@@ -493,25 +544,21 @@ const collectTextSearchResults = (root: HTMLElement, rawQuery: string): TextSear
   }
 
   const scopes = new Map<HTMLElement, { segments: SearchTextSegment[]; text: string }>();
-  const walker = document.createTreeWalker(
-    root,
-    NodeFilter.SHOW_TEXT,
-    {
-      acceptNode: (node) => {
-        if (!(node instanceof Text)) return NodeFilter.FILTER_REJECT;
-        if (!node.data) return NodeFilter.FILTER_REJECT;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (node) => {
+      if (!(node instanceof Text)) return NodeFilter.FILTER_REJECT;
+      if (!node.data) return NodeFilter.FILTER_REJECT;
 
-        const parentElement = node.parentElement;
-        if (!parentElement) return NodeFilter.FILTER_REJECT;
-        if (parentElement.closest('[aria-hidden="true"]')) return NodeFilter.FILTER_REJECT;
-        if (parentElement.closest('.cm-header-toolbar, .cm-language-select, .lobe-float-toolbar')) {
-          return NodeFilter.FILTER_REJECT;
-        }
+      const parentElement = node.parentElement;
+      if (!parentElement) return NodeFilter.FILTER_REJECT;
+      if (parentElement.closest('[aria-hidden="true"]')) return NodeFilter.FILTER_REJECT;
+      if (parentElement.closest('.cm-header-toolbar, .cm-language-select, .lobe-float-toolbar')) {
+        return NodeFilter.FILTER_REJECT;
+      }
 
-        return NodeFilter.FILTER_ACCEPT;
-      },
+      return NodeFilter.FILTER_ACCEPT;
     },
-  );
+  });
 
   while (walker.nextNode()) {
     const textNode = walker.currentNode as Text;
@@ -586,108 +633,39 @@ const navigateToHash = (href: string) => {
   return true;
 };
 
-
-const createHeadingAnchorValue = (text: string) =>
-  text
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^\p{Letter}\p{Number}\s-]/gu, '')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '');
-
-const createHeadingAnchorId = (text: string, counts: Map<string, number>) => {
-  const base = createHeadingAnchorValue(text) || 'section';
-  const nextCount = counts.get(base) ?? 0;
-  counts.set(base, nextCount + 1);
-  return nextCount === 0 ? base : base + '-' + nextCount;
+const getRailTickWidth = (depth: number) => {
+  if (depth <= 0) return 18;
+  if (depth === 1) return 14;
+  if (depth === 2) return 10;
+  return 7;
 };
 
-const cloneTableDimensionsSnapshot = (
-  snapshot: TableDimensionsSnapshot,
-): TableDimensionsSnapshot => ({
-  colWidths: snapshot.colWidths ? [...snapshot.colWidths] : undefined,
-  rowHeights: { ...snapshot.rowHeights },
-  structureSignature: snapshot.structureSignature,
-});
-
-const areNumberArraysEqual = (a?: number[], b?: number[]) => {
-  if (!a && !b) return true;
-  if (!a || !b || a.length !== b.length) return false;
-
-  for (let index = 0; index < a.length; index += 1) {
-    if (a[index] !== b[index]) return false;
-  }
-
-  return true;
-};
-
-const areRowHeightsEqual = (
-  a: Record<string, number | undefined>,
-  b: Record<string, number | undefined>,
-) => {
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) return false;
-
-  for (const key of aKeys) {
-    if (!(key in b)) return false;
-    if (a[key] !== b[key]) return false;
-  }
-
-  return true;
-};
-
-const hasTableDimensionsDifference = (a: TableDimensionsSnapshot, b: TableDimensionsSnapshot) =>
-  a.structureSignature !== b.structureSignature ||
-  !areNumberArraysEqual(a.colWidths, b.colWidths) ||
-  !areRowHeightsEqual(a.rowHeights, b.rowHeights);
-
-const getTableStructureSignature = (tableNode: { getChildren: () => any[]; getColumnCount: () => number }) => {
-  const rows = tableNode.getChildren().filter($isTableRowNode);
-  return `${tableNode.getColumnCount()}:${rows.length}:${rows.map((row) => row.getChildren().length).join(',')}`;
-};
-
-const collectTableDimensionsSnapshots = () => {
-  const snapshots = new Map<string, TableDimensionsSnapshot>();
-
-  const visit = (node: any) => {
-    if ($isTableNode(node)) {
-      const rows = node.getChildren().filter($isTableRowNode);
-      const rowHeights = Object.fromEntries(rows.map((row) => [row.getKey(), row.getHeight()]));
-
-      snapshots.set(node.getKey(), {
-        colWidths: node.getColWidths() ? [...node.getColWidths()!] : undefined,
-        rowHeights,
-        structureSignature: getTableStructureSignature(node),
-      });
-      return;
-    }
-
-    if (!$isElementNode(node)) return;
-    node.getChildren().forEach(visit);
-  };
-
-  visit($getRoot());
-  return snapshots;
+const EDITOR_SURFACE_STYLE: React.CSSProperties = {
+  minHeight: '100%',
+  paddingBottom: 96,
 };
 
 const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
   const editor = useEditor();
-  const editorState = useEditorState(editor);
 
   const locale = useMemo(() => getEditorLocale(), []);
   const userLanguage = navigator.language.toLowerCase();
 
   const [fileName, setFileName] = useState<string>('Untitled.md');
   const [editorMaxWidth, setEditorMaxWidth] = useState<number>(780);
-  const [useVscodeThemeColor, setUseVscodeThemeColor] = useState<boolean>(true);
+  const [useVscodeThemeColor, setUseVscodeThemeColor] = useState<boolean>(
+    () => document.body.dataset.useVscodeThemeColor !== '0',
+  );
+  const [tocStyle, setTocStyle] = useState<TocStyle>('rail');
+  const [docHasLeadingH1, setDocHasLeadingH1] = useState<boolean>(false);
+  const [leadingHtmlSource, setLeadingHtmlSource] = useState<string | null>(null);
+  const [leadingHtmlHasH1, setLeadingHtmlHasH1] = useState<boolean>(false);
+  const [leadingHtmlEditMode, setLeadingHtmlEditMode] = useState<boolean>(false);
   const [frontMatterText, setFrontMatterText] = useState<string | null>(null);
   const [frontMatterRawMode, setFrontMatterRawMode] = useState(false);
   const [tocItems, setTocItems] = useState<TocItem[]>([]);
   const [tocCollapsed, setTocCollapsed] = useState<boolean>(true);
+  const [railExpanded, setRailExpanded] = useState<boolean>(false);
   const [viewportWidth, setViewportWidth] = useState<number>(() => window.innerWidth);
   const [activeTocId, setActiveTocId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -697,17 +675,28 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
   const [searchLimitReached, setSearchLimitReached] = useState(false);
   const [searchRefreshVersion, setSearchRefreshVersion] = useState(0);
   const deferredSearchQuery = useDeferredValue(searchQuery);
+
   const titleText = useMemo(() => {
     const name = fileName?.trim() || 'Untitled';
     const stripped = name.replace(/\.(md|markdown)$/i, '');
     return stripped || name;
   }, [fileName]);
 
+  // Automatically hide the redundant filename banner whenever the document already
+  // starts with an H1 heading (either Markdown `# Title` or GitHub HTML `<h1>`).
+  const shouldShowDocumentTitle = !docHasLeadingH1 && !leadingHtmlHasH1;
+
+  const sanitizedLeadingHtml = useMemo(
+    () => (leadingHtmlSource !== null ? sanitizeGitHubHtml(leadingHtmlSource) : ''),
+    [leadingHtmlSource],
+  );
+
   const frontMatterParsed = useMemo(
     () => (frontMatterText === null ? null : parseFrontMatterData(frontMatterText)),
     [frontMatterText],
   );
 
+  const mainScrollRef = useRef<HTMLElement | null>(null);
   const readyRef = useRef(false);
   const applyingRemoteRef = useRef(false);
   const hasUserInteractionRef = useRef(false);
@@ -715,21 +704,37 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
   const pendingRemoteContentRef = useRef<string | null>(null);
   const frontMatterRef = useRef<string | null>(null);
   const frontMatterTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const leadingHtmlPrefixRef = useRef<string | null>(null);
+  const leadingHtmlTrailingGapRef = useRef<string>('\n\n');
+  const leadingHtmlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const editorInitializedRef = useRef(false);
   const tocRafRef = useRef<number | undefined>(undefined);
   const activeTocRafRef = useRef<number | undefined>(undefined);
   const searchRefreshRafRef = useRef<number | undefined>(undefined);
+  const tocHeadingNodesRef = useRef<HTMLElement[]>([]);
+  const tocHasTitleItemRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchMatchesRef = useRef<TextSearchMatch[]>([]);
   const searchOpenRef = useRef(false);
   const searchQueryRef = useRef('');
+  const railCloseTimerRef = useRef<number | undefined>(undefined);
   const uploadResolversRef = useRef(
     new Map<string, { reject: (reason?: unknown) => void; resolve: (value: { url: string }) => void }>(),
   );
-  const cachedTableDimensionsRef = useRef(new Map<string, TableDimensionsSnapshot>());
-  const lastObservedTableDimensionsRef = useRef(new Map<string, TableDimensionsSnapshot>());
-  const isRestoringTableDimensionsRef = useRef(false);
   const normalizedSearchQuery = deferredSearchQuery.trim();
+
+  const applyOptions = useCallback((options?: EditorOptions) => {
+    if (!options) return;
+    if (typeof options.editorMaxWidth === 'number') {
+      setEditorMaxWidth(options.editorMaxWidth);
+    }
+    if (typeof options.useVscodeThemeColor === 'boolean') {
+      setUseVscodeThemeColor(options.useVscodeThemeColor);
+    }
+    if (options.tocStyle === 'rail' || options.tocStyle === 'sidebar') {
+      setTocStyle(options.tocStyle);
+    }
+  }, []);
 
   const scheduleSearchRefresh = useCallback(() => {
     if (!searchOpenRef.current || !searchQueryRef.current.trim()) {
@@ -770,19 +775,22 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
     clearSearchHighlights();
   }, []);
 
-  const jumpToSearchMatch = useCallback((direction: 1 | -1) => {
-    setSearchActiveIndex((previous) => {
-      if (searchMatchCount <= 0) return 0;
-      const next = previous + direction;
-      if (next < 0) return searchMatchCount - 1;
-      if (next >= searchMatchCount) return 0;
-      return next;
-    });
-  }, [searchMatchCount]);
+  const jumpToSearchMatch = useCallback(
+    (direction: 1 | -1) => {
+      setSearchActiveIndex((previous) => {
+        if (searchMatchCount <= 0) return 0;
+        const next = previous + direction;
+        if (next < 0) return searchMatchCount - 1;
+        if (next >= searchMatchCount) return 0;
+        return next;
+      });
+    },
+    [searchMatchCount],
+  );
 
   const focusEditorWithoutScrolling = useCallback(() => {
-    const previousScrollX = window.scrollX;
-    const previousScrollY = window.scrollY;
+    const scrollEl = mainScrollRef.current;
+    const previousScrollTop = scrollEl?.scrollTop ?? window.scrollY;
 
     window.requestAnimationFrame(() => {
       const editorRoot = getEditorRootElement();
@@ -792,22 +800,21 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
           editorRoot.focus({ preventScroll: true });
         } catch {
           editorRoot.focus();
-          window.scrollTo(previousScrollX, previousScrollY);
+          if (scrollEl) scrollEl.scrollTop = previousScrollTop;
         }
         return;
       }
 
       editor.focus();
-      window.scrollTo(previousScrollX, previousScrollY);
+      if (scrollEl) scrollEl.scrollTop = previousScrollTop;
     });
   }, [editor]);
 
   const updateTocFromDom = useCallback(() => {
-    const headingNodes = Array.from(
-      document.querySelectorAll<HTMLElement>(
-        ".editor-frame [data-lexical-editor='true'] h1, .editor-frame [data-lexical-editor='true'] h2, .editor-frame [data-lexical-editor='true'] h3, .editor-frame [data-lexical-editor='true'] h4, .editor-frame [data-lexical-editor='true'] h5, .editor-frame [data-lexical-editor='true'] h6",
-      ),
-    );
+    const editorRoot = getEditorRootElement();
+    const headingNodes = editorRoot
+      ? Array.from(editorRoot.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'))
+      : [];
 
     const extracted = headingNodes
       .map((node) => {
@@ -817,14 +824,21 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
       })
       .filter((item) => Boolean(item.text));
 
+    const firstHeading = extracted[0];
+    setDocHasLeadingH1(Boolean(firstHeading && firstHeading.level === 1));
+
     const headingAnchorCounts = new Map<string, number>();
+    const minLevel = extracted.reduce((min, item) => Math.min(min, item.level), 6);
+    const activeNodes: HTMLElement[] = [];
+
     const nextItems: TocItem[] = extracted.map((item, index) => {
       const id = `toc-heading-${index}`;
       const anchorId = createHeadingAnchorId(item.text, headingAnchorCounts);
       item.node.dataset.tocId = id;
       item.node.id = anchorId;
+      activeNodes.push(item.node);
       return {
-        depth: Math.max(0, item.level - 1),
+        depth: Math.max(0, item.level - minLevel),
         id,
         level: item.level,
         text: item.text,
@@ -838,7 +852,11 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
       node.removeAttribute('id');
     });
 
-    if (nextItems.length > 0) {
+    tocHeadingNodesRef.current = activeNodes;
+
+    const includeTitleInToc = nextItems.length > 0 && shouldShowDocumentTitle;
+    tocHasTitleItemRef.current = includeTitleInToc;
+    if (includeTitleInToc) {
       nextItems.unshift({
         depth: 0,
         id: tocTitleId,
@@ -851,9 +869,10 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
 
     if (nextItems.length === 0) {
       setTocCollapsed(true);
+      setRailExpanded(false);
       setActiveTocId(null);
     }
-  }, [titleText]);
+  }, [shouldShowDocumentTitle, titleText]);
 
   const updateActiveTocFromScroll = useCallback(() => {
     const nativeSelection = window.getSelection();
@@ -862,32 +881,28 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
       selectionAnchorNode instanceof Element
         ? selectionAnchorNode
         : selectionAnchorNode?.parentElement ?? null;
-    const activeHeadingBySelection = selectionAnchorElement?.closest<HTMLElement>(
-      tocActiveSelector,
-    );
+    const activeHeadingBySelection = selectionAnchorElement?.closest<HTMLElement>(tocActiveSelector);
     const activeHeadingId = activeHeadingBySelection?.dataset.tocId ?? null;
     if (activeHeadingId) {
       setActiveTocId((previous) => (previous === activeHeadingId ? previous : activeHeadingId));
       return;
     }
 
-    const headingNodes = Array.from(
-      document.querySelectorAll<HTMLElement>(tocHeadingSelector),
-    );
-
+    const headingNodes = tocHeadingNodesRef.current;
     if (headingNodes.length === 0) {
       setActiveTocId(null);
       return;
     }
 
-    const anchorY = Math.max(56, Math.min(84, window.innerHeight * 0.1));
+    const anchorY = Math.max(56, Math.min(96, window.innerHeight * 0.12));
     const hysteresis = 6;
 
-    let currentId = tocItems.some((item) => item.id === tocTitleId)
+    let currentId = tocHasTitleItemRef.current
       ? tocTitleId
       : headingNodes[0].dataset.tocId ?? null;
 
     for (const node of headingNodes) {
+      if (!node.isConnected) continue;
       const id = node.dataset.tocId;
       if (!id) continue;
 
@@ -899,16 +914,16 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
     }
 
     setActiveTocId((previous) => (previous === currentId ? previous : currentId));
-  }, [tocItems]);
+  }, []);
 
   const scheduleActiveTocSync = useCallback(() => {
     if (activeTocRafRef.current !== undefined) {
-      window.cancelAnimationFrame(activeTocRafRef.current);
+      return;
     }
 
     activeTocRafRef.current = window.requestAnimationFrame(() => {
-      updateActiveTocFromScroll();
       activeTocRafRef.current = undefined;
+      updateActiveTocFromScroll();
     });
   }, [updateActiveTocFromScroll]);
 
@@ -918,9 +933,9 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
     }
 
     tocRafRef.current = window.requestAnimationFrame(() => {
+      tocRafRef.current = undefined;
       updateTocFromDom();
       scheduleActiveTocSync();
-      tocRafRef.current = undefined;
     });
   }, [scheduleActiveTocSync, updateTocFromDom]);
 
@@ -937,15 +952,7 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
   }, [normalizedSearchQuery]);
 
   useEffect(() => {
-    if (!searchOpen) {
-      searchMatchesRef.current = [];
-      setSearchMatchCount(0);
-      setSearchLimitReached(false);
-      clearSearchHighlights();
-      return;
-    }
-
-    if (!normalizedSearchQuery) {
+    if (!searchOpen || !normalizedSearchQuery) {
       searchMatchesRef.current = [];
       setSearchMatchCount(0);
       setSearchLimitReached(false);
@@ -988,14 +995,14 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
     }
   }, [normalizedSearchQuery, searchActiveIndex, searchMatchCount, searchOpen]);
 
-  const syncTimerRef = useRef<any>(undefined);
+  const syncTimerRef = useRef<number | undefined>(undefined);
 
   const patchEditorTranslation = useCallback(
     (instance: IEditor) => {
       const originalT = instance.t?.bind(instance);
 
       instance.t = ((key: string, params?: Record<string, unknown>) => {
-        const raw = locale[key] ?? enEditorLocale[key] ?? (originalT as any)?.(key) ?? key;
+        const raw = locale[key] ?? enEditorLocale[key] ?? (originalT as any)?.(key, params) ?? key;
         if (typeof raw !== 'string') return key;
         return safeTemplate(raw, params);
       }) as IEditor['t'];
@@ -1008,18 +1015,34 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
   const scheduleSearchRefreshRef = useRef(scheduleSearchRefresh);
   scheduleSearchRefreshRef.current = scheduleSearchRefresh;
 
-  const getFullMarkdown = useCallback(
-    () => joinFrontMatter(frontMatterRef.current, String(editor.getDocument('markdown') ?? '')),
-    [editor],
-  );
+  const getFullMarkdown = useCallback(() => {
+    const body = String(editor.getDocument('markdown') ?? '');
+    const withHtml = leadingHtmlPrefixRef.current ? `${leadingHtmlPrefixRef.current}${body}` : body;
+    return joinFrontMatter(frontMatterRef.current, withHtml);
+  }, [editor]);
 
   const setEditorMarkdown = useCallback(
     (markdown: string) => {
       const split = splitFrontMatter(markdown);
-      const body = sanitizeHtmlBlocksForParser(split.body);
+      const htmlSplit = splitLeadingHtmlHeader(split.body);
+      const body = sanitizeHtmlBlocksForParser(htmlSplit.body);
       frontMatterRef.current = split.frontMatter;
+      leadingHtmlPrefixRef.current = htmlSplit.rawPrefix;
+      leadingHtmlTrailingGapRef.current = htmlSplit.trailingGap || '\n\n';
+
       const nextFrontMatterText = split.frontMatter !== null ? split.frontMatterText : null;
+      const nextLeadingHtmlSource = htmlSplit.rawPrefix !== null ? htmlSplit.source : null;
       setFrontMatterText((previous) => (previous === nextFrontMatterText ? previous : nextFrontMatterText));
+      setLeadingHtmlSource((previous) =>
+        previous === nextLeadingHtmlSource ? previous : nextLeadingHtmlSource,
+      );
+      setLeadingHtmlHasH1(htmlSplit.hasH1);
+      setDocHasLeadingH1(hasLeadingH1Heading(body));
+
+      const fullReconstructed = joinFrontMatter(
+        split.frontMatter,
+        htmlSplit.rawPrefix ? `${htmlSplit.rawPrefix}${body}` : body,
+      );
 
       if (!readyRef.current) {
         pendingRemoteContentRef.current = body;
@@ -1028,7 +1051,7 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
 
       const currentMarkdown = String(editor.getDocument('markdown') ?? '');
       if (currentMarkdown === body) {
-        lastSyncedMarkdownRef.current = joinFrontMatter(split.frontMatter, body);
+        lastSyncedMarkdownRef.current = fullReconstructed;
         return;
       }
 
@@ -1037,7 +1060,7 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
       editor.setDocument('markdown', body, { keepId: true });
       applyingRemoteRef.current = false;
 
-      lastSyncedMarkdownRef.current = joinFrontMatter(split.frontMatter, body);
+      lastSyncedMarkdownRef.current = fullReconstructed;
       scheduleTocSyncRef.current();
       scheduleSearchRefreshRef.current();
     },
@@ -1048,10 +1071,6 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
     (instance: IEditor) => {
       readyRef.current = true;
       patchEditorTranslation(instance);
-      const lexicalEditor = instance.getLexicalEditor?.();
-      if (lexicalEditor) {
-        setScrollableTablesActive(lexicalEditor, false);
-      }
 
       if (!editorInitializedRef.current) {
         editorInitializedRef.current = true;
@@ -1061,29 +1080,26 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
           instance.setDocument('markdown', pendingContent, { keepId: true });
           applyingRemoteRef.current = false;
         }
-        lastSyncedMarkdownRef.current = joinFrontMatter(
-          frontMatterRef.current,
-          String(instance.getDocument('markdown') ?? ''),
-        );
+        const initialBody = String(instance.getDocument('markdown') ?? '');
+        const withHtml = leadingHtmlPrefixRef.current
+          ? `${leadingHtmlPrefixRef.current}${initialBody}`
+          : initialBody;
+        lastSyncedMarkdownRef.current = joinFrontMatter(frontMatterRef.current, withHtml);
       }
       pendingRemoteContentRef.current = null;
 
-      scheduleTocSync();
+      scheduleTocSyncRef.current();
     },
-    [patchEditorTranslation, scheduleTocSync],
+    [patchEditorTranslation],
   );
 
   const syncToHostImmediate = useCallback(() => {
     if (syncTimerRef.current !== undefined) {
-      clearTimeout(syncTimerRef.current);
+      window.clearTimeout(syncTimerRef.current);
       syncTimerRef.current = undefined;
     }
 
-    if (applyingRemoteRef.current) {
-      return;
-    }
-
-    if (!hasUserInteractionRef.current) {
+    if (applyingRemoteRef.current || !hasUserInteractionRef.current) {
       return;
     }
 
@@ -1106,18 +1122,18 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
     }
 
     if (syncTimerRef.current !== undefined) {
-      clearTimeout(syncTimerRef.current);
+      window.clearTimeout(syncTimerRef.current);
     }
 
-    syncTimerRef.current = setTimeout(() => {
-      syncToHostImmediate();
+    syncTimerRef.current = window.setTimeout(() => {
       syncTimerRef.current = undefined;
+      syncToHostImmediate();
     }, 280);
   }, [syncToHostImmediate]);
 
   const handleSave = useCallback(() => {
     if (syncTimerRef.current !== undefined) {
-      clearTimeout(syncTimerRef.current);
+      window.clearTimeout(syncTimerRef.current);
       syncTimerRef.current = undefined;
     }
 
@@ -1146,40 +1162,67 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
     if (!textarea) return;
     textarea.style.height = 'auto';
     textarea.style.height = `${textarea.scrollHeight}px`;
-    // Also re-run when toggling between preview/edit: the textarea remounts
-    // while frontMatterText stays the same, so it alone would not retrigger.
   }, [frontMatterText, frontMatterRawMode]);
 
-  const handleImageUpload = useCallback(async (file: File): Promise<{ url: string }> => {
-    const requestId = createRequestId();
-    const dataBase64 = await fileToBase64(file);
+  const handleLeadingHtmlChange = useCallback(
+    (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+      const value = event.target.value;
+      leadingHtmlPrefixRef.current = buildLeadingHtmlPrefix(
+        value,
+        leadingHtmlTrailingGapRef.current,
+      );
+      setLeadingHtmlSource(value);
+      setLeadingHtmlHasH1(/<h1[\s>]/i.test(value));
+      hasUserInteractionRef.current = true;
+      syncToHost();
+    },
+    [syncToHost],
+  );
 
-    return new Promise<{ url: string }>((resolve, reject) => {
-      const timeout = window.setTimeout(() => {
-        uploadResolversRef.current.delete(requestId);
-        reject(new Error(userLanguage.startsWith('zh') ? '图片保存超时，请重试。' : 'Image upload timed out.'));
-      }, 30_000);
+  useEffect(() => {
+    const textarea = leadingHtmlTextareaRef.current;
+    if (!textarea) return;
+    textarea.style.height = 'auto';
+    textarea.style.height = `${textarea.scrollHeight}px`;
+  }, [leadingHtmlSource, leadingHtmlEditMode]);
 
-      uploadResolversRef.current.set(requestId, {
-        reject: (reason) => {
-          window.clearTimeout(timeout);
-          reject(reason);
-        },
-        resolve: (value) => {
-          window.clearTimeout(timeout);
-          resolve(value);
-        },
+  const handleImageUpload = useCallback(
+    async (file: File): Promise<{ url: string }> => {
+      const requestId = createRequestId();
+      const dataBase64 = await fileToBase64(file);
+
+      return new Promise<{ url: string }>((resolve, reject) => {
+        const timeout = window.setTimeout(() => {
+          uploadResolversRef.current.delete(requestId);
+          reject(
+            new Error(
+              userLanguage.startsWith('zh') ? '图片保存超时，请重试。' : 'Image upload timed out.',
+            ),
+          );
+        }, 30_000);
+
+        uploadResolversRef.current.set(requestId, {
+          reject: (reason) => {
+            window.clearTimeout(timeout);
+            reject(reason);
+          },
+          resolve: (value) => {
+            window.clearTimeout(timeout);
+            resolve(value);
+          },
+        });
+
+        vscode.postMessage({
+          command: 'upload-image',
+          dataBase64,
+          fileName: file.name,
+          mimeType: file.type,
+          requestId,
+        });
       });
-
-      vscode.postMessage({
-        command: 'upload-image',
-        dataBase64,
-        fileName: file.name,
-        mimeType: file.type,
-        requestId,
-      });
-    });
-  }, [userLanguage]);
+    },
+    [userLanguage],
+  );
 
   const slashItems = useMemo(() => {
     const data = [
@@ -1234,6 +1277,22 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
       },
       { type: 'divider' as const },
       {
+        icon: InfoIcon,
+        key: 'alert',
+        label: locale['slash.alert'] || 'Callout Alert',
+        onSelect: (currentEditor: IEditor) => {
+          currentEditor.dispatchCommand(INSERT_ALERT_COMMAND, { alertType: 'note' });
+        },
+      },
+      {
+        icon: ChevronRightSquareIcon,
+        key: 'details',
+        label: locale['slash.collapsible'] || 'Collapsible Section',
+        onSelect: (currentEditor: IEditor) => {
+          currentEditor.dispatchCommand(INSERT_COLLAPSIBLE_COMMAND, undefined);
+        },
+      },
+      {
         icon: MinusIcon,
         key: 'hr',
         label: locale['slash.hr'] || 'Divider',
@@ -1267,6 +1326,14 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
           queueMicrotask(() => currentEditor.focus());
         },
       },
+      {
+        icon: SuperscriptIcon,
+        key: 'footnote',
+        label: locale['slash.footnote'] || 'Footnote',
+        onSelect: (currentEditor: IEditor) => {
+          currentEditor.dispatchCommand(INSERT_FOOTNOTE_COMMAND, undefined);
+        },
+      },
     ];
 
     return data.map((item) => {
@@ -1293,111 +1360,61 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
     }) as any;
   }, [locale]);
 
+  const slashOption = useMemo(() => ({ items: slashItems }), [slashItems]);
+
+  // Memoize plugins so unrelated React state updates (TOC active item, search UI,
+  // viewport width) never cause @lobehub/editor to rebuild its plugin elements.
+  const editorPlugins = useMemo(
+    () => [
+      ReactLiteXmlPlugin,
+      ReactListPlugin,
+      ReactCodePlugin,
+      ReactMermaidCodemirrorPlugin,
+      ReactHRPlugin,
+      Editor.withProps(ReactImagePlugin, {
+        defaultBlockImage: true,
+        handleUpload: handleImageUpload,
+      }),
+      ReactLinkPlugin,
+      ReactTablePlugin,
+      ReactMathPlugin,
+      ReactAlertPlugin,
+      ReactCollapsiblePlugin,
+      ReactFootnotePlugin,
+      ReactVirtualBlockPlugin,
+      Editor.withProps(ReactBlockPlugin, { anchorPadding: 0 }),
+      Editor.withProps(ReactToolbarPlugin, {
+        children: <InlineToolbar floating editor={editor} labels={locale} />,
+      }),
+    ],
+    [editor, handleImageUpload, locale],
+  );
+
+  // Lightweight update listener: no full-tree traversal and no JSON.stringify on every keystroke.
   useEffect(() => {
     patchEditorTranslation(editor);
 
     const lexicalEditor = editor.getLexicalEditor?.();
     if (!lexicalEditor) return;
 
-    let previousContent = JSON.stringify(editor.getDocument('text'));
-    lastObservedTableDimensionsRef.current = lexicalEditor.getEditorState().read(() => collectTableDimensionsSnapshots());
-
-    const unregister = lexicalEditor.registerUpdateListener(({ dirtyElements, dirtyLeaves, editorState, tags }) => {
+    const unregister = lexicalEditor.registerUpdateListener(({ dirtyElements, dirtyLeaves }) => {
       if (dirtyElements.size === 0 && dirtyLeaves.size === 0) return;
 
-      let currentTableSnapshots = new Map<string, TableDimensionsSnapshot>();
-      editorState.read(() => {
-        currentTableSnapshots = collectTableDimensionsSnapshots();
-      });
-
-      const isHistoricUpdate = tags.has(HISTORIC_TAG);
-      const cachedTableDimensions = cachedTableDimensionsRef.current;
-      const previousTableSnapshots = lastObservedTableDimensionsRef.current;
-
-      if (isRestoringTableDimensionsRef.current) {
-        isRestoringTableDimensionsRef.current = false;
-      } else if (!applyingRemoteRef.current) {
-        if (isHistoricUpdate) {
-          const tablesToRestore = Array.from(cachedTableDimensions.entries()).filter(([tableKey, cachedSnapshot]) => {
-            const current = currentTableSnapshots.get(tableKey);
-            if (!current) return false;
-            if (current.structureSignature !== cachedSnapshot.structureSignature) return false;
-
-            return hasTableDimensionsDifference(current, cachedSnapshot);
-          });
-
-          if (tablesToRestore.length > 0) {
-            isRestoringTableDimensionsRef.current = true;
-            queueMicrotask(() => {
-              lexicalEditor.update(
-                () => {
-                  for (const [tableKey, cachedSnapshot] of tablesToRestore) {
-                    const tableNode = $getNodeByKey(tableKey);
-                    if (!$isTableNode(tableNode)) continue;
-                    if (getTableStructureSignature(tableNode) !== cachedSnapshot.structureSignature) continue;
-
-                    tableNode.setColWidths(cachedSnapshot.colWidths ? [...cachedSnapshot.colWidths] : undefined);
-
-                    for (const row of tableNode.getChildren().filter($isTableRowNode)) {
-                      row.setHeight(cachedSnapshot.rowHeights[row.getKey()]);
-                    }
-                  }
-                },
-                { tag: HISTORY_MERGE_TAG },
-              );
-            });
-          }
-        } else {
-          for (const tableKey of cachedTableDimensions.keys()) {
-            if (!currentTableSnapshots.has(tableKey)) {
-              cachedTableDimensions.delete(tableKey);
-            }
-          }
-
-          for (const [tableKey, current] of currentTableSnapshots) {
-            const previous = previousTableSnapshots.get(tableKey);
-            const cachedSnapshot = cachedTableDimensions.get(tableKey);
-
-            if (cachedSnapshot && cachedSnapshot.structureSignature !== current.structureSignature) {
-              cachedTableDimensions.delete(tableKey);
-            }
-
-            if (previous && hasTableDimensionsDifference(previous, current)) {
-              cachedTableDimensions.set(tableKey, cloneTableDimensionsSnapshot(current));
-            }
-          }
-        }
-      }
-
-      lastObservedTableDimensionsRef.current = currentTableSnapshots;
-
-      const currentContent = JSON.stringify(editor.getDocument('text'));
-      if (currentContent === previousContent) return;
-      previousContent = currentContent;
-
-      // Only genuine DOM events mark user interaction (see markUserInteraction).
-      // Programmatic updates from editor plugins (e.g. queueMicrotask fixes that
-      // run after the initial content load) must never sync back to the host,
-      // otherwise a freshly opened file would be marked as modified.
       syncToHost();
-      scheduleTocSync();
-      scheduleSearchRefresh();
+      scheduleTocSyncRef.current();
+      scheduleSearchRefreshRef.current();
     });
 
     return () => unregister();
-  }, [editor, patchEditorTranslation, scheduleSearchRefresh, scheduleTocSync, syncToHost]);
+  }, [editor, patchEditorTranslation, syncToHost]);
 
   useEffect(() => {
     return () => {
-      if (tocRafRef.current !== undefined) {
-        window.cancelAnimationFrame(tocRafRef.current);
-      }
-      if (activeTocRafRef.current !== undefined) {
-        window.cancelAnimationFrame(activeTocRafRef.current);
-      }
-      if (searchRefreshRafRef.current !== undefined) {
-        window.cancelAnimationFrame(searchRefreshRafRef.current);
-      }
+      if (tocRafRef.current !== undefined) window.cancelAnimationFrame(tocRafRef.current);
+      if (activeTocRafRef.current !== undefined) window.cancelAnimationFrame(activeTocRafRef.current);
+      if (searchRefreshRafRef.current !== undefined) window.cancelAnimationFrame(searchRefreshRafRef.current);
+      if (syncTimerRef.current !== undefined) window.clearTimeout(syncTimerRef.current);
+      if (railCloseTimerRef.current !== undefined) window.clearTimeout(railCloseTimerRef.current);
       clearSearchHighlights();
     };
   }, []);
@@ -1408,8 +1425,9 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
       return Boolean(
         target.closest('.editor-frame') ||
           target.closest('.lobe-float-toolbar') ||
-          target.closest('.ant-popover') ||
-          target.closest('.ant-dropdown'),
+          target.closest('[data-floating-ui-portal]') ||
+          target.closest('[role="menu"]') ||
+          target.closest('[role="dialog"]'),
       );
     };
 
@@ -1442,42 +1460,40 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
   useEffect(() => {
     const handleResize = () => {
       setViewportWidth(window.innerWidth);
+      scheduleActiveTocSync();
     };
 
-    window.addEventListener('resize', handleResize);
+    window.addEventListener('resize', handleResize, { passive: true });
     return () => window.removeEventListener('resize', handleResize);
-  }, []);
+  }, [scheduleActiveTocSync]);
 
+  // Single passive scroll listener on the primary scroll container + selectionchange.
   useEffect(() => {
+    const scrollEl = mainScrollRef.current;
     const handleScroll = () => {
       scheduleActiveTocSync();
     };
-    const handleSelectionChange = () => {
-      scheduleActiveTocSync();
-    };
 
-    document.addEventListener('scroll', handleScroll, true);
-    document.addEventListener('selectionchange', handleSelectionChange);
-    window.addEventListener('scroll', handleScroll, true);
-    window.addEventListener('wheel', handleScroll, { capture: true, passive: true });
-    window.addEventListener('touchmove', handleScroll, { capture: true, passive: true });
-    window.addEventListener('resize', handleScroll);
+    scrollEl?.addEventListener('scroll', handleScroll, { passive: true });
+    document.addEventListener('selectionchange', handleScroll);
     scheduleActiveTocSync();
 
     return () => {
-      document.removeEventListener('scroll', handleScroll, true);
-      document.removeEventListener('selectionchange', handleSelectionChange);
-      window.removeEventListener('scroll', handleScroll, true);
-      window.removeEventListener('wheel', handleScroll, true);
-      window.removeEventListener('touchmove', handleScroll, true);
-      window.removeEventListener('resize', handleScroll);
+      scrollEl?.removeEventListener('scroll', handleScroll);
+      document.removeEventListener('selectionchange', handleScroll);
     };
   }, [scheduleActiveTocSync, tocItems.length]);
+
+  useEffect(() => {
+    scheduleTocSync();
+  }, [shouldShowDocumentTitle, scheduleTocSync]);
 
   const setEditorMarkdownRef = useRef(setEditorMarkdown);
   setEditorMarkdownRef.current = setEditorMarkdown;
   const onThemeChangeRef = useRef(onThemeChange);
   onThemeChangeRef.current = onThemeChange;
+  const applyOptionsRef = useRef(applyOptions);
+  applyOptionsRef.current = applyOptions;
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent<HostMessage>) => {
@@ -1491,13 +1507,21 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
         return;
       }
 
+      if (message.command === 'config') {
+        applyOptionsRef.current(message.options);
+        return;
+      }
+
       if (message.command === 'perform-copy') {
         const target = document.activeElement;
-        if (isCodeSelectionTarget(target) || target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+        if (
+          isCodeSelectionTarget(target) ||
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement
+        ) {
           const selectedText = collectSelectionText(target);
           if (selectedText) copySelectionToHost(selectedText);
         } else {
-          // Let Lexical serialize rich text, tables and node selections.
           document.execCommand('copy');
         }
         return;
@@ -1512,7 +1536,9 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
           resolver.resolve({ url: message.url });
         } else {
           resolver.reject(
-            new Error(message.error || (userLanguage.startsWith('zh') ? '图片保存失败。' : 'Image upload failed.')),
+            new Error(
+              message.error || (userLanguage.startsWith('zh') ? '图片保存失败。' : 'Image upload failed.'),
+            ),
           );
         }
         return;
@@ -1520,10 +1546,7 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
 
       if (message.command === 'update') {
         if (message.theme) onThemeChangeRef.current(message.theme);
-        if (message.options?.editorMaxWidth) setEditorMaxWidth(message.options.editorMaxWidth);
-        if (typeof message.options?.useVscodeThemeColor === 'boolean') {
-          setUseVscodeThemeColor(message.options.useVscodeThemeColor);
-        }
+        applyOptionsRef.current(message.options);
 
         if (message.meta?.fileName) setFileName(message.meta.fileName);
         if (typeof message.content === 'string') {
@@ -1545,8 +1568,10 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
   }, [userLanguage]);
 
   useEffect(() => {
+    document.documentElement.dataset.theme = theme;
     document.body.dataset.theme = theme;
     document.body.dataset.useVscodeThemeColor = useVscodeThemeColor ? '1' : '0';
+    setLobeTheme({ appearance: theme });
   }, [theme, useVscodeThemeColor]);
 
   useEffect(() => {
@@ -1573,16 +1598,19 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
       }
 
       if (key === 'escape' && searchOpenRef.current && !target?.closest('.editor-search')) {
-        if (isInCodeMirror) {
-          return;
-        }
-
+        if (isInCodeMirror) return;
         event.preventDefault();
         closeSearch();
         return;
       }
 
-      if (hasPrimaryModifier && key === 'c' && !event.shiftKey && !event.altKey && isCodeSelectionTarget(target)) {
+      if (
+        hasPrimaryModifier &&
+        key === 'c' &&
+        !event.shiftKey &&
+        !event.altKey &&
+        isCodeSelectionTarget(target)
+      ) {
         const selectedText = collectSelectionText(target);
         if (selectedText) {
           event.preventDefault();
@@ -1594,24 +1622,18 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
 
       if (!hasPrimaryModifier) return;
 
-      const isSave = key === 's';
-      if (isSave) {
+      if (key === 's') {
         event.preventDefault();
         handleSave();
         return;
       }
 
-      if (isInCodeMirror) {
-        return;
-      }
-
-      if (!isInEditorArea) return;
+      if (isInCodeMirror || !isInEditorArea) return;
 
       const lexicalEditor = editor.getLexicalEditor?.();
       if (!lexicalEditor) return;
 
-      const isSelectAll = key === 'a';
-      if (isSelectAll) {
+      if (key === 'a') {
         event.preventDefault();
         lexicalEditor.dispatchCommand(SELECT_ALL_COMMAND, event);
         return;
@@ -1634,8 +1656,6 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
       const target = event.target instanceof HTMLElement ? event.target : null;
       if (!isCodeSelectionTarget(target)) return;
       const selectedText = collectSelectionText(target);
-      // Keep the outer Lexical editor from copying its stale selection, even
-      // when the caret inside the code block has no selected text.
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!selectedText) return;
@@ -1707,11 +1727,6 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
   }, []);
 
   const isMarkdownFile = useMemo(() => /\.(md|markdown)$/i.test(fileName || ''), [fileName]);
-  const markdownFileIconSrc = useMemo(
-    () => resolveWebviewAssetUrl(theme === 'dark' ? markdownFileWhiteIcon : markdownFileIcon),
-    [theme],
-  );
-  const tocToggleIconSrc = useMemo(() => resolveWebviewAssetUrl(tocToggleIcon), []);
   const searchHasResults = searchMatchCount > 0;
   const searchResultLabel = useMemo(() => {
     if (!normalizedSearchQuery) {
@@ -1731,7 +1746,9 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
       const target = event.target as HTMLElement | null;
       if (target?.closest('.editor-doc-head')) return;
       if (target?.closest('.editor-frontmatter')) return;
+      if (target?.closest('.editor-html-header')) return;
       if (target?.closest('.editor-toc')) return;
+      if (target?.closest('.editor-toc-rail')) return;
       if (target?.closest('.editor-toc-toggle')) return;
       if (target?.closest('.editor-toc-hotspot')) return;
       if (target?.closest('.mermaid-preview-panel')) return;
@@ -1755,16 +1772,11 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
   }, []);
 
   const showToc = tocItems.length > 0;
-  const tocDocked = viewportWidth >= editorMaxWidth + 300;
-  const tocFloating = showToc && !tocDocked;
-  const tocExpanded = showToc && !tocCollapsed;
-  const toggleIconStyle = useMemo(
-    () =>
-      ({
-        '--toc-toggle-icon': `url("${tocToggleIconSrc}")`,
-      }) as React.CSSProperties,
-    [tocToggleIconSrc],
-  );
+  const useRailToc = showToc && tocStyle === 'rail';
+  const useSidebarToc = showToc && tocStyle === 'sidebar';
+  const tocDocked = useSidebarToc && viewportWidth >= editorMaxWidth + 300;
+  const tocFloating = useSidebarToc && !tocDocked;
+  const tocExpanded = useSidebarToc && !tocCollapsed;
 
   const openToc = useCallback(() => {
     setTocCollapsed(false);
@@ -1776,20 +1788,41 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
     setTocCollapsed(true);
   }, [tocFloating]);
 
+  const handleRailEnter = useCallback(() => {
+    if (railCloseTimerRef.current !== undefined) {
+      window.clearTimeout(railCloseTimerRef.current);
+      railCloseTimerRef.current = undefined;
+    }
+    setRailExpanded(true);
+  }, []);
+
+  const handleRailLeave = useCallback(() => {
+    if (railCloseTimerRef.current !== undefined) {
+      window.clearTimeout(railCloseTimerRef.current);
+    }
+    railCloseTimerRef.current = window.setTimeout(() => {
+      railCloseTimerRef.current = undefined;
+      setRailExpanded(false);
+    }, 180);
+  }, []);
+
   useEffect(() => {
-    if (!showToc) return;
+    if (!useSidebarToc) return;
     if (tocDocked) {
       setTocCollapsed(false);
     }
-  }, [showToc, tocDocked]);
+  }, [useSidebarToc, tocDocked]);
+
+  const isZh = userLanguage.startsWith('zh');
 
   return (
     <div className="app-shell" style={{ '--editor-max-width': `${editorMaxWidth}px` } as React.CSSProperties}>
       <main
         className={`editor-main ${tocDocked && tocExpanded ? 'editor-main-has-toc' : ''}`}
+        ref={mainScrollRef}
         onClick={handleMainClick}
       >
-        {showToc && (
+        {useSidebarToc && (
           <>
             {tocFloating && tocCollapsed && (
               <div
@@ -1803,20 +1836,76 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
               />
             )}
             <button
-              aria-label={tocExpanded ? (userLanguage.startsWith('zh') ? '收起目录' : 'Collapse table of contents') : (userLanguage.startsWith('zh') ? '展开目录' : 'Expand table of contents')}
+              aria-label={
+                tocExpanded
+                  ? isZh
+                    ? '收起目录'
+                    : 'Collapse table of contents'
+                  : isZh
+                    ? '展开目录'
+                    : 'Expand table of contents'
+              }
               className={`editor-toc-toggle ${tocFloating ? 'editor-toc-toggle--floating' : 'editor-toc-toggle--docked'}`}
               type="button"
-              style={toggleIconStyle}
               onClick={(event) => {
                 event.stopPropagation();
                 setTocCollapsed((previous) => !previous);
               }}
               onMouseEnter={tocFloating && tocCollapsed ? openToc : undefined}
             >
-              <span aria-hidden="true" className="editor-toc-toggle-icon" />
+              <PanelLeftIcon size={16} strokeWidth={1.8} />
             </button>
           </>
         )}
+
+        {useRailToc && (
+          <aside
+            aria-label={locale['toc.ariaLabel'] || 'Table of contents'}
+            className={`editor-toc-rail ${railExpanded ? 'is-expanded' : ''}`}
+            onClick={(event) => event.stopPropagation()}
+            onMouseEnter={handleRailEnter}
+            onMouseLeave={handleRailLeave}
+          >
+            <button
+              aria-expanded={railExpanded}
+              aria-label={locale['toc.expand'] || 'Expand table of contents'}
+              className="editor-toc-rail-lines"
+              type="button"
+              onClick={() => setRailExpanded((previous) => !previous)}
+            >
+              {tocItems.slice(0, 32).map((item) => (
+                <span
+                  key={item.id}
+                  className={`editor-toc-rail-line ${activeTocId === item.id ? 'is-active' : ''}`}
+                  style={{ width: `${getRailTickWidth(item.depth)}px` }}
+                />
+              ))}
+            </button>
+            <div
+              className={`editor-toc-rail-panel ${railExpanded ? 'is-open' : 'is-closed'}`}
+              onWheel={(event) => event.stopPropagation()}
+            >
+              <div className="editor-toc-rail-header">{locale['toc.title'] || 'Outline'}</div>
+              <nav className="editor-toc-list" role="navigation">
+                {tocItems.map((item) => (
+                  <button
+                    key={item.id}
+                    className={`editor-toc-item ${activeTocId === item.id ? 'is-active' : ''}`}
+                    data-depth={item.depth}
+                    data-level={item.level}
+                    style={{ '--toc-depth': item.depth } as React.CSSProperties}
+                    title={item.text}
+                    type="button"
+                    onClick={() => handleTocJump(item.id)}
+                  >
+                    {item.text}
+                  </button>
+                ))}
+              </nav>
+            </div>
+          </aside>
+        )}
+
         {searchOpen && (
           <div
             className="editor-search"
@@ -1886,14 +1975,15 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
             </button>
           </div>
         )}
+
         <div className="editor-layout">
-          {showToc && (
+          {useSidebarToc && (
             <aside
               className={`editor-toc ${tocFloating ? 'editor-toc--floating' : 'editor-toc--docked'} ${tocExpanded ? 'is-open' : 'is-closed'}`}
               onClick={(event) => event.stopPropagation()}
-              onWheel={(event) => event.stopPropagation()}
-              onTouchMove={(event) => event.stopPropagation()}
               onMouseLeave={tocFloating ? closeTocForHover : undefined}
+              onTouchMove={(event) => event.stopPropagation()}
+              onWheel={(event) => event.stopPropagation()}
             >
               <nav className="editor-toc-list" role="navigation">
                 {tocItems.map((item) => (
@@ -1903,6 +1993,7 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
                     data-depth={item.depth}
                     data-level={item.level}
                     style={{ '--toc-depth': item.depth } as React.CSSProperties}
+                    title={item.text}
                     type="button"
                     onClick={() => handleTocJump(item.id)}
                   >
@@ -1914,19 +2005,20 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
           )}
           <div className="editor-content">
             <div className="editor-frame">
-              <div className="editor-doc-head">
-                <h1 className="editor-doc-title" data-toc-id={showToc ? tocTitleId : undefined}>
-                  {isMarkdownFile && (
-                    <span aria-hidden="true" className="editor-doc-title-icon">
-                      <img alt="" className="editor-doc-title-icon-image" src={markdownFileIconSrc} />
-                    </span>
-                  )}
-                  {titleText}
-                </h1>
-              </div>
+              {shouldShowDocumentTitle && (
+                <div className="editor-doc-head">
+                  <h1 className="editor-doc-title" data-toc-id={showToc ? tocTitleId : undefined}>
+                    {isMarkdownFile && (
+                      <span aria-hidden="true" className="editor-doc-title-icon">
+                        <MarkdownBadgeIcon />
+                      </span>
+                    )}
+                    {titleText}
+                  </h1>
+                </div>
+              )}
               {frontMatterText !== null &&
                 (() => {
-                  const isZh = userLanguage.startsWith('zh');
                   const parseError = frontMatterParsed?.error ?? false;
                   const tableData = parseError ? null : frontMatterParsed?.data ?? null;
                   const showRaw = frontMatterRawMode || tableData === null;
@@ -1971,35 +2063,49 @@ const EditorApp = ({ theme, onThemeChange }: EditorAppProps) => {
                     </div>
                   );
                 })()}
+              {leadingHtmlSource !== null && (
+                <section
+                  className={`editor-html-header ${leadingHtmlEditMode ? 'is-editing' : ''}`}
+                  onClick={(event) => event.stopPropagation()}
+                  onPointerDown={(event) => event.stopPropagation()}
+                >
+                  <button
+                    aria-pressed={leadingHtmlEditMode}
+                    className="editor-html-header-toggle"
+                    title={leadingHtmlEditMode ? (isZh ? '预览 HTML 头部' : 'Preview HTML header') : isZh ? '编辑 HTML 源码' : 'Edit HTML source'}
+                    type="button"
+                    onClick={() => setLeadingHtmlEditMode((previous) => !previous)}
+                  >
+                    <CodeXmlIcon size={13} strokeWidth={1.9} />
+                    <span>{leadingHtmlEditMode ? (isZh ? '预览' : 'Preview') : 'HTML'}</span>
+                  </button>
+                  {leadingHtmlEditMode ? (
+                    <textarea
+                      ref={leadingHtmlTextareaRef}
+                      aria-label="HTML header source"
+                      className="editor-html-header-code"
+                      rows={3}
+                      spellCheck={false}
+                      value={leadingHtmlSource}
+                      onChange={handleLeadingHtmlChange}
+                    />
+                  ) : (
+                    <div
+                      className="editor-html-header-preview"
+                      dangerouslySetInnerHTML={{ __html: sanitizedLeadingHtml }}
+                    />
+                  )}
+                </section>
+              )}
               <Editor
                 autoFocus
                 content={pendingRemoteContentRef.current ?? ''}
                 editor={editor}
-                lineEmptyPlaceholder={userLanguage.startsWith('zh') ? '输入 / 调出命令' : 'Type / for commands'}
-                plugins={[
-                  ReactLiteXmlPlugin,
-                  ReactListPlugin,
-                  ReactCodePlugin,
-                  ReactMermaidCodemirrorPlugin,
-                  ReactHRPlugin,
-                  Editor.withProps(ReactImagePlugin, {
-                    defaultBlockImage: true,
-                    handleUpload: handleImageUpload,
-                  }),
-                  CustomLinkPlugin,
-                  ReactTablePlugin,
-                  ReactMathPlugin,
-                  Editor.withProps(ReactToolbarPlugin, {
-                    children: (
-                      <InlineToolbar floating editor={editor} editorState={editorState} labels={locale} />
-                    ),
-                  }),
-                ]}
-                slashOption={{ items: slashItems }}
-                style={{
-                  minHeight: '100%',
-                  paddingBottom: 72,
-                }}
+                enableHeadingAnchor
+                lineEmptyPlaceholder={isZh ? '输入 / 调出命令' : 'Type / for commands'}
+                plugins={editorPlugins}
+                slashOption={slashOption}
+                style={EDITOR_SURFACE_STYLE}
                 type={'text'}
                 onInit={handleEditorInit}
               />
@@ -2037,31 +2143,30 @@ class ErrorBoundary extends Component<{ children: React.ReactNode }, ErrorBounda
   }
 }
 
+const getInitialTheme = (): ThemeType =>
+  document.body.dataset.theme === 'dark' || document.documentElement.dataset.theme === 'dark'
+    ? 'dark'
+    : 'light';
+
 const Root = () => {
   const locale = useMemo(() => getEditorLocale(), []);
-  const [theme, setTheme] = useState<ThemeType>('light');
+  const editorProviderConfig = useMemo(() => ({ locale }), [locale]);
+  const [theme, setTheme] = useState<ThemeType>(getInitialTheme);
 
   const handleThemeChange = useCallback((nextTheme: ThemeType) => {
     setTheme(nextTheme);
   }, []);
 
   return (
-    <ThemeProvider
-      appearance={theme}
-      defaultAppearance={theme}
-      defaultThemeMode={theme}
-      enableCustomFonts={false}
-    >
-      <ConfigProvider motion={motion}>
-        <EditorProvider
-          config={{
-            locale,
-          }}
-        >
-          <EditorApp onThemeChange={handleThemeChange} theme={theme} />
+    <ThemeScope appearance={theme} className="lobe-theme-root">
+      <ConfigProvider enableCustomFonts={false} motion={motion as any}>
+        <EditorProvider config={editorProviderConfig}>
+          <EditorThemeContext.Provider value={theme}>
+            <EditorApp onThemeChange={handleThemeChange} theme={theme} />
+          </EditorThemeContext.Provider>
         </EditorProvider>
       </ConfigProvider>
-    </ThemeProvider>
+    </ThemeScope>
   );
 };
 
@@ -2071,9 +2176,7 @@ if (!rootNode) {
 }
 
 createRoot(rootNode).render(
-  <React.StrictMode>
-    <ErrorBoundary>
-      <Root />
-    </ErrorBoundary>
-  </React.StrictMode>,
+  <ErrorBoundary>
+    <Root />
+  </ErrorBoundary>,
 );

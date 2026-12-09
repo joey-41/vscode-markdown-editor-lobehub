@@ -8,16 +8,21 @@ const CONFIG_NAMESPACE = 'lobehub-markdown-editor';
 // menu copying use VS Code's native webview routing.
 const activeEditorPanels = new Map<string, vscode.WebviewPanel>();
 
+type TocStyle = 'rail' | 'sidebar';
+
+interface EditorOptionsPayload {
+  editorMaxWidth: number;
+  tocStyle: TocStyle;
+  useVscodeThemeColor: boolean;
+}
+
 interface WebviewInitPayload {
   command: 'update';
   type: 'init' | 'update';
   content: string;
   theme: 'light' | 'dark';
   revision?: number;
-  options?: {
-    editorMaxWidth: number;
-    useVscodeThemeColor: boolean;
-  };
+  options?: EditorOptionsPayload;
   meta?: {
     fileName: string;
     filePath: string;
@@ -45,7 +50,10 @@ interface UploadImageResultMessage {
 }
 
 function getThemeKind(): 'light' | 'dark' {
-  return vscode.window.activeColorTheme.kind === vscode.ColorThemeKind.Dark ? 'dark' : 'light';
+  const kind = vscode.window.activeColorTheme?.kind;
+  return kind === vscode.ColorThemeKind?.Dark || kind === vscode.ColorThemeKind?.HighContrast
+    ? 'dark'
+    : 'light';
 }
 
 function getNonce() {
@@ -73,12 +81,45 @@ function getRelativePath(uri: vscode.Uri): string {
   return relative || path.basename(uri.fsPath || uri.path);
 }
 
-function getConfig() {
-  const config = vscode.workspace.getConfiguration(CONFIG_NAMESPACE);
+function getConfig(): EditorOptionsPayload {
+  const config = vscode.workspace.getConfiguration?.(CONFIG_NAMESPACE);
+  const tocStyle = config?.get<string>('tocStyle', 'rail') === 'sidebar' ? 'sidebar' : 'rail';
 
   return {
-    editorMaxWidth: config.get<number>('editorMaxWidth', 780),
-    useVscodeThemeColor: config.get<boolean>('useVscodeThemeColor', true),
+    editorMaxWidth: config?.get<number>('editorMaxWidth', 780) ?? 780,
+    tocStyle,
+    useVscodeThemeColor: config?.get<boolean>('useVscodeThemeColor', true) ?? true,
+  };
+}
+
+function computeMinimalTextDiff(
+  previousText: string,
+  nextText: string,
+): { start: number; end: number; replacement: string } | null {
+  if (previousText === nextText) return null;
+
+  const prevLen = previousText.length;
+  const nextLen = nextText.length;
+  const minLen = Math.min(prevLen, nextLen);
+
+  let prefix = 0;
+  while (prefix < minLen && previousText.charCodeAt(prefix) === nextText.charCodeAt(prefix)) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (
+    suffix < maxSuffix &&
+    previousText.charCodeAt(prevLen - 1 - suffix) === nextText.charCodeAt(nextLen - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+
+  return {
+    start: prefix,
+    end: prevLen - suffix,
+    replacement: nextText.slice(prefix, nextLen - suffix),
   };
 }
 
@@ -387,7 +428,9 @@ class LobeHubMarkdownEditorProvider implements vscode.CustomTextEditorProvider {
       pendingApplyChain = pendingApplyChain
         .then(async () => {
           const normalizedContent = normalizeContentForDocument(content, document);
-          if (normalizedContent === document.getText()) {
+          const previousText = document.getText();
+          const diff = computeMinimalTextDiff(previousText, normalizedContent);
+          if (!diff) {
             return;
           }
 
@@ -396,10 +439,15 @@ class LobeHubMarkdownEditorProvider implements vscode.CustomTextEditorProvider {
 
           try {
             const edit = new vscode.WorkspaceEdit();
-            const fullRange = document.validateRange(
-              new vscode.Range(0, 0, Number.MAX_VALUE, Number.MAX_VALUE),
+            const range =
+              typeof document.positionAt === 'function'
+                ? new vscode.Range(document.positionAt(diff.start), document.positionAt(diff.end))
+                : document.validateRange(new vscode.Range(0, 0, Number.MAX_VALUE, Number.MAX_VALUE));
+            edit.replace(
+              document.uri,
+              range,
+              typeof document.positionAt === 'function' ? diff.replacement : normalizedContent,
             );
-            edit.replace(document.uri, fullRange, normalizedContent);
             const applied = await vscode.workspace.applyEdit(edit);
             if (applied) {
               lastAppliedContent = normalizedContent;
@@ -458,7 +506,10 @@ class LobeHubMarkdownEditorProvider implements vscode.CustomTextEditorProvider {
         if (!event.affectsConfiguration(CONFIG_NAMESPACE)) {
           return;
         }
-        postDocumentToWebview('update');
+        webviewPanel.webview.postMessage({
+          command: 'config',
+          options: getConfig(),
+        });
       }),
     );
 
@@ -627,23 +678,26 @@ class LobeHubMarkdownEditorProvider implements vscode.CustomTextEditorProvider {
     const docDirUri = vscode.Uri.joinPath(documentUri, '..');
     const baseHref = webview.asWebviewUri(docDirUri).toString() + '/';
     const nonce = getNonce();
+    const initialTheme = getThemeKind();
+    const initialConfig = getConfig();
+    const useVscodeThemeColor = initialConfig.useVscodeThemeColor ? '1' : '0';
 
     return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="${initialTheme}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <base href="${baseHref}" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'none'; img-src ${webview.cspSource} https: data: blob:; font-src ${webview.cspSource} data:; style-src ${webview.cspSource} 'unsafe-inline'; connect-src ${webview.cspSource} https://registry.npmmirror.com https://unpkg.com; worker-src blob:; script-src 'nonce-${nonce}' ${webview.cspSource} https://registry.npmmirror.com https://unpkg.com blob:;"
+    content="default-src 'none'; img-src ${webview.cspSource} https: data: blob:; font-src ${webview.cspSource} data:; style-src ${webview.cspSource} 'unsafe-inline'; connect-src ${webview.cspSource} https://registry.npmmirror.com https://unpkg.com; worker-src blob:; script-src 'nonce-${nonce}' ${webview.cspSource} https://registry.npmmirror.com https://unpkg.com blob: 'wasm-unsafe-eval';"
   />
   <link rel="stylesheet" href="${styleUri}" />
   <title>LobeHub Markdown Editor</title>
 </head>
-<body>
+<body data-theme="${initialTheme}" data-use-vscode-theme-color="${useVscodeThemeColor}">
   <div id="root"></div>
-  <script nonce="${nonce}" src="${scriptUri}"></script>
+  <script type="module" nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;
   }

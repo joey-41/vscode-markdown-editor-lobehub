@@ -2,11 +2,57 @@
 // CODEMIRROR_BUNDLE can point to the exact CDN script used by @lobehub/editor.
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 
+const MIME_TYPES = {
+  '.css': 'text/css; charset=utf-8',
+  '.gif': 'image/gif',
+  '.jpg': 'image/jpeg',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+};
+
 (async () => {
-  const server = http.createServer((_req, res) => { res.setHeader('Content-Type', 'text/html'); res.end('<div id="root"></div>'); });
+  const distDir = path.resolve(path.dirname(process.env.EDITOR_BUNDLE || 'media/dist/main.js'));
+  const entryName = path.basename(process.env.EDITOR_BUNDLE || 'media/dist/main.js');
+  const server = http.createServer((req, res) => {
+    const reqPath = (req.url || '/').split('?')[0];
+    if (reqPath === '/' || reqPath === '/index.html') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end(
+        `<!DOCTYPE html><html data-theme="light"><head><link rel="stylesheet" href="/main.css" /></head><body data-theme="light"><div id="root"></div><script>
+          window.writes = [];
+          window.acquireVsCodeApi = () => ({
+            getState: () => undefined, setState: () => {},
+            postMessage: message => {
+              if (message.command === 'copy-clipboard') {
+                window.writes.push(message.text);
+                window.postMessage({ command: 'copy-clipboard-result', requestId: message.requestId, ok: !window.failCopy, error: 'Test failure' }, '*');
+              }
+            },
+          });
+        </script><script type="module" src="/${entryName}"></script></body></html>`,
+      );
+      return;
+    }
+
+    const filePath = path.resolve(distDir, reqPath.replace(/^\/+/, ''));
+    if (!filePath.startsWith(distDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      res.statusCode = 404;
+      res.end('Not found');
+      return;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
+    fs.createReadStream(filePath).pipe(res);
+  });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrome', headless: true }).catch(error => { server.close(); throw error; });
   try {
@@ -17,20 +63,8 @@ const http = require('node:http');
       }));
     }
     await page.goto(`http://127.0.0.1:${server.address().port}`);
-    await page.evaluate(() => {
-      window.writes = [];
-      window.acquireVsCodeApi = () => ({
-        getState: () => undefined, setState: () => {},
-        postMessage: message => {
-          if (message.command === 'copy-clipboard') {
-            window.writes.push(message.text);
-            window.postMessage({ command: 'copy-clipboard-result', requestId: message.requestId, ok: !window.failCopy, error: 'Test failure' }, '*');
-          }
-        },
-      });
-    });
-    await page.addScriptTag({ path: path.resolve(process.env.EDITOR_BUNDLE || 'media/dist/main.js') });
-    await page.waitForTimeout(500);
+    await page.waitForSelector("[data-lexical-editor='true']", { timeout: 10000 });
+    await page.waitForTimeout(300);
     await page.evaluate(() => window.postMessage({
       command: 'update', type: 'init',
       content: '# Clipboard test\n\nBody with **bold** text.\n\n```javascript\nconst first = 1;\nconst second = 2;\n```\n',

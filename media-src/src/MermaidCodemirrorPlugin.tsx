@@ -1,154 +1,175 @@
-import { useLexicalComposerContext } from '@lobehub/editor/es/editor-kernel/react';
-import { MODES } from '@lobehub/editor/es/plugins/codemirror-block/lib/mode';
-import type { CodeMirrorNode } from '@lobehub/editor/es/plugins/codemirror-block/node/CodeMirrorNode';
-import { CodemirrorPlugin } from '@lobehub/editor/es/plugins/codemirror-block/plugin';
-import ReactCodemirrorNode from '@lobehub/editor/es/plugins/codemirror-block/react/CodemirrorNode';
-import mermaid from 'mermaid';
-import type { LexicalEditor } from 'lexical';
-import { Maximize2Icon, Minimize2Icon, RotateCcwIcon, ZoomInIcon, ZoomOutIcon } from 'lucide-react';
-import React, { type FC, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ReactCodemirrorPlugin, useLexicalComposerContext } from '@lobehub/editor';
+import {
+  CodeXmlIcon,
+  Maximize2Icon,
+  Minimize2Icon,
+  RotateCcwIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
+} from 'lucide-react';
+import React, {
+  createContext,
+  type FC,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 
-type ThemeType = 'dark' | 'light';
+export type EditorThemeType = 'dark' | 'light';
+
+export const EditorThemeContext = createContext<EditorThemeType>('light');
 
 interface ReactMermaidCodemirrorPluginProps {
   className?: string;
 }
-
-interface MermaidCodemirrorNodeProps {
-  className?: string;
-  editor: LexicalEditor;
-  node: CodeMirrorNode;
-}
-
-const MERMAID_MODE_VALUE = 'mermaid';
-
-const ensureMermaidMode = () => {
-  const existed = MODES.some((mode) => mode.value === MERMAID_MODE_VALUE);
-  if (existed) return;
-
-  MODES.push({
-    ext: ['mermaid', 'mmd'],
-    name: 'Mermaid',
-    syntax: 'markdown',
-    value: MERMAID_MODE_VALUE,
-  });
-};
 
 const isMermaidLanguage = (language?: string) => {
   const normalized = language?.trim().toLowerCase();
   return normalized === 'mermaid' || normalized === 'mmd';
 };
 
-const useBodyTheme = (): ThemeType => {
-  const [theme, setTheme] = useState<ThemeType>(
-    () => (document.body.dataset.theme === 'dark' ? 'dark' : 'light'),
-  );
+// Lazy-load mermaid (~2.4 MB with graph layout deps) only when a Mermaid block
+// actually enters the viewport, keeping cold-start bundle tiny for regular docs.
+let mermaidModulePromise: Promise<typeof import('mermaid')> | null = null;
+let initializedMermaidTheme: EditorThemeType | null = null;
 
-  useEffect(() => {
-    const updateTheme = () => {
-      setTheme(document.body.dataset.theme === 'dark' ? 'dark' : 'light');
-    };
+const getMermaid = async (theme: EditorThemeType) => {
+  if (!mermaidModulePromise) {
+    // Load d3-transition alongside mermaid so ESM splitting preserves Selection.prototype.transition
+    mermaidModulePromise = Promise.all([
+      import('mermaid'),
+      import('d3-transition').catch(() => undefined),
+    ]).then(([mod]) => mod);
+  }
+  const mod = await mermaidModulePromise;
+  const mermaid = mod.default;
 
-    updateTheme();
-
-    const observer = new MutationObserver(updateTheme);
-    observer.observe(document.body, {
-      attributeFilter: ['data-theme'],
-      attributes: true,
+  if (initializedMermaidTheme !== theme) {
+    mermaid.initialize({
+      securityLevel: 'strict',
+      startOnLoad: false,
+      suppressErrorRendering: true,
+      theme: theme === 'dark' ? 'dark' : 'default',
     });
+    initializedMermaidTheme = theme;
+  }
 
-    return () => observer.disconnect();
-  }, []);
-
-  return theme;
+  return mermaid;
 };
 
-let initializedMermaidTheme: ThemeType | null = null;
+interface MermaidPreviewProps {
+  code: string;
+  codeExpanded: boolean;
+  onToggleCode: () => void;
+}
 
-const initMermaid = (theme: ThemeType) => {
-  if (initializedMermaidTheme === theme) return;
-
-  mermaid.initialize({
-    securityLevel: 'strict',
-    startOnLoad: false,
-    suppressErrorRendering: true,
-    theme: theme === 'dark' ? 'dark' : 'default',
-  });
-
-  initializedMermaidTheme = theme;
-};
-
-const MermaidPreview: FC<{ code: string }> = ({ code }) => {
-  const theme = useBodyTheme();
+const MermaidPreview: FC<MermaidPreviewProps> = ({ code, codeExpanded, onToggleCode }) => {
+  const theme = useContext(EditorThemeContext);
   const isZh = useMemo(() => navigator.language.toLowerCase().startsWith('zh'), []);
+
   const [error, setError] = useState<string | null>(null);
   const [isEmpty, setIsEmpty] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [hasEnteredViewport, setHasEnteredViewport] = useState(false);
   const [scale, setScale] = useState(1);
-  const [position, setPosition] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
+  const sectionRef = useRef<HTMLElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const viewportRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const positionRef = useRef({ x: 0, y: 0 });
+  const scaleRef = useRef(1);
   const dragStartRef = useRef({ x: 0, y: 0 });
   const isPointerDownRef = useRef(false);
   const renderTokenRef = useRef(0);
+  const hasRenderedOnceRef = useRef(false);
+
+  const applyTransform = useCallback((x: number, y: number, nextScale: number, animate = false) => {
+    const contentEl = contentRef.current;
+    if (!contentEl) return;
+    contentEl.style.transition = animate ? 'transform 140ms cubic-bezier(0.2, 0, 0, 1)' : 'none';
+    contentEl.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${nextScale})`;
+  }, []);
+
+  const updateScale = useCallback(
+    (updater: (prev: number) => number) => {
+      setScale((prev) => {
+        const next = updater(prev);
+        scaleRef.current = next;
+        applyTransform(positionRef.current.x, positionRef.current.y, next, true);
+        return next;
+      });
+    },
+    [applyTransform],
+  );
 
   const zoomIn = useCallback(() => {
-    setScale((prev) => Math.min(4, Math.round((prev + 0.2) * 10) / 10));
-  }, []);
+    updateScale((prev) => Math.min(4, Math.round((prev + 0.2) * 10) / 10));
+  }, [updateScale]);
 
   const zoomOut = useCallback(() => {
-    setScale((prev) => Math.max(0.2, Math.round((prev - 0.2) * 10) / 10));
-  }, []);
+    updateScale((prev) => Math.max(0.2, Math.round((prev - 0.2) * 10) / 10));
+  }, [updateScale]);
 
   const resetZoom = useCallback(() => {
+    positionRef.current = { x: 0, y: 0 };
+    scaleRef.current = 1;
     setScale(1);
-    setPosition({ x: 0, y: 0 });
-  }, []);
+    applyTransform(0, 0, 1, true);
+  }, [applyTransform]);
 
   const toggleFullscreen = useCallback(() => {
     setIsFullscreen((prev) => !prev);
   }, []);
 
   const handleDoubleClick = useCallback(() => {
-    if (scale !== 1 || position.x !== 0 || position.y !== 0) {
+    if (scaleRef.current !== 1 || positionRef.current.x !== 0 || positionRef.current.y !== 0) {
       resetZoom();
     } else {
-      setScale(1.6);
+      updateScale(() => 1.6);
     }
-  }, [position.x, position.y, resetZoom, scale]);
+  }, [resetZoom, updateScale]);
 
   const handleWheel = useCallback(
     (event: React.WheelEvent) => {
-      if (event.ctrlKey || event.metaKey || scale !== 1 || isFullscreen) {
+      if (event.ctrlKey || event.metaKey || scaleRef.current !== 1 || isFullscreen) {
         event.preventDefault();
         event.stopPropagation();
         const delta = event.deltaY < 0 ? 0.15 : -0.15;
-        setScale((prev) => Math.min(4, Math.max(0.2, Number((prev + delta).toFixed(2)))));
+        updateScale((prev) => Math.min(4, Math.max(0.2, Number((prev + delta).toFixed(2)))));
       }
     },
-    [isFullscreen, scale],
+    [isFullscreen, updateScale],
   );
 
   const handlePointerDown = useCallback((event: React.PointerEvent) => {
     if (event.button !== 0) return;
     isPointerDownRef.current = true;
     dragStartRef.current = {
-      x: event.clientX - position.x,
-      y: event.clientY - position.y,
+      x: event.clientX - positionRef.current.x,
+      y: event.clientY - positionRef.current.y,
     };
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
     setIsDragging(true);
-  }, [position.x, position.y]);
-
-  const handlePointerMove = useCallback((event: React.PointerEvent) => {
-    if (!isPointerDownRef.current) return;
-    setPosition({
-      x: event.clientX - dragStartRef.current.x,
-      y: event.clientY - dragStartRef.current.y,
-    });
   }, []);
+
+  // Mutate transform directly during pointer drag to keep pan 60fps with zero React re-renders.
+  const handlePointerMove = useCallback(
+    (event: React.PointerEvent) => {
+      if (!isPointerDownRef.current) return;
+      const nextX = event.clientX - dragStartRef.current.x;
+      const nextY = event.clientY - dragStartRef.current.y;
+      positionRef.current = { x: nextX, y: nextY };
+      applyTransform(nextX, nextY, scaleRef.current, false);
+    },
+    [applyTransform],
+  );
 
   const handlePointerUp = useCallback((event: React.PointerEvent) => {
     isPointerDownRef.current = false;
@@ -159,6 +180,29 @@ const MermaidPreview: FC<{ code: string }> = ({ code }) => {
       // ignore
     }
   }, []);
+
+  // Defer loading & rendering off-screen diagrams until near the viewport.
+  useEffect(() => {
+    if (hasEnteredViewport) return;
+    const target = sectionRef.current;
+    if (!target || typeof IntersectionObserver === 'undefined') {
+      setHasEnteredViewport(true);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setHasEnteredViewport(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '220px 0px' },
+    );
+
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [hasEnteredViewport]);
 
   useEffect(() => {
     if (!isFullscreen) return;
@@ -173,6 +217,8 @@ const MermaidPreview: FC<{ code: string }> = ({ code }) => {
   }, [isFullscreen]);
 
   useEffect(() => {
+    if (!hasEnteredViewport) return;
+
     const target = containerRef.current;
     if (!target) return;
 
@@ -180,56 +226,78 @@ const MermaidPreview: FC<{ code: string }> = ({ code }) => {
     if (!source) {
       target.innerHTML = '';
       setIsEmpty(true);
+      setIsLoading(false);
       setError(null);
       return;
     }
 
     setIsEmpty(false);
-    setError(null);
-
     renderTokenRef.current += 1;
     const currentToken = renderTokenRef.current;
+    const delay = hasRenderedOnceRef.current ? 260 : 0;
 
-    void (async () => {
-      try {
-        initMermaid(theme);
-        const { bindFunctions, svg } = await mermaid.render(
-          `mermaid-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-          source,
-        );
+    if (!hasRenderedOnceRef.current) {
+      setIsLoading(true);
+    }
 
-        if (!containerRef.current || currentToken !== renderTokenRef.current) return;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const mermaid = await getMermaid(theme);
+          if (!containerRef.current || currentToken !== renderTokenRef.current) return;
 
-        containerRef.current.innerHTML = svg;
-        bindFunctions?.(containerRef.current);
-      } catch (reason) {
-        if (!containerRef.current || currentToken !== renderTokenRef.current) return;
+          const { bindFunctions, svg } = await mermaid.render(
+            `mermaid-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+            source,
+          );
 
-        containerRef.current.innerHTML = '';
-        setError(
-          reason instanceof Error
-            ? reason.message
-            : isZh
-              ? 'Mermaid 渲染失败'
-              : 'Failed to render Mermaid diagram',
-        );
-      }
-    })();
-  }, [code, isZh, theme]);
+          if (!containerRef.current || currentToken !== renderTokenRef.current) return;
+
+          containerRef.current.innerHTML = svg;
+          bindFunctions?.(containerRef.current);
+          hasRenderedOnceRef.current = true;
+          setError(null);
+          setIsLoading(false);
+        } catch (reason) {
+          if (!containerRef.current || currentToken !== renderTokenRef.current) return;
+
+          containerRef.current.innerHTML = '';
+          setIsLoading(false);
+          setError(
+            reason instanceof Error
+              ? reason.message
+              : isZh
+                ? 'Mermaid 渲染失败'
+                : 'Failed to render Mermaid diagram',
+          );
+        }
+      })();
+    }, delay);
+
+    return () => window.clearTimeout(timer);
+  }, [code, hasEnteredViewport, isZh, theme]);
 
   return (
     <section
       className={`mermaid-preview-panel ${isFullscreen ? 'mermaid-preview-panel--fullscreen' : ''}`}
+      ref={sectionRef}
       onClick={(event) => event.stopPropagation()}
       onMouseDown={(event) => event.stopPropagation()}
       onPointerDown={(event) => event.stopPropagation()}
     >
-      <header className="mermaid-preview-header">
-        <span className="mermaid-preview-title">
-          {isZh ? 'Mermaid 流程图预览' : 'Mermaid Diagram Preview'}
-        </span>
+      <div className="mermaid-preview-toolbar">
+        <button
+          aria-label={codeExpanded ? (isZh ? '隐藏源码' : 'Hide code') : isZh ? '编辑源码' : 'Edit code'}
+          className={`mermaid-preview-btn ${codeExpanded ? 'is-active' : ''}`}
+          title={codeExpanded ? (isZh ? '隐藏源码' : 'Hide code') : isZh ? '编辑 Mermaid 源码' : 'Edit Mermaid code'}
+          type="button"
+          onClick={onToggleCode}
+        >
+          <CodeXmlIcon size={14} />
+        </button>
         {!isEmpty && !error && (
-          <div className="mermaid-preview-toolbar">
+          <>
+            <span aria-hidden="true" className="mermaid-preview-divider" />
             <button
               aria-label={isZh ? '缩小' : 'Zoom out'}
               className="mermaid-preview-btn"
@@ -285,31 +353,30 @@ const MermaidPreview: FC<{ code: string }> = ({ code }) => {
             >
               {isFullscreen ? <Minimize2Icon size={14} /> : <Maximize2Icon size={14} />}
             </button>
-          </div>
+          </>
         )}
-      </header>
+      </div>
+
       <div className="mermaid-preview-body">
         {isEmpty ? (
           <div className="mermaid-preview-empty">
-            {isZh ? 'Mermaid 代码块为空' : 'Mermaid block is empty'}
+            {isZh ? 'Mermaid 代码块为空，点击右上角代码图标编辑' : 'Empty Mermaid block — click code icon to edit'}
           </div>
         ) : (
           <div
             className={`mermaid-preview-viewport ${scale !== 1 || isFullscreen ? 'is-grabbable' : ''} ${isDragging ? 'is-dragging' : ''}`}
-            ref={viewportRef}
             onDoubleClick={handleDoubleClick}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onWheel={handleWheel}
           >
-            <div
-              className="mermaid-preview-content"
-              style={{
-                transform: `translate(${position.x}px, ${position.y}px) scale(${scale})`,
-                transition: isDragging ? 'none' : 'transform 120ms cubic-bezier(0.2, 0, 0, 1)',
-              }}
-            >
+            {isLoading && (
+              <div className="mermaid-preview-loading">
+                {isZh ? '正在渲染 Mermaid 图表…' : 'Rendering Mermaid diagram…'}
+              </div>
+            )}
+            <div className="mermaid-preview-content" ref={contentRef}>
               <div className="mermaid-preview-canvas" ref={containerRef} />
             </div>
           </div>
@@ -320,59 +387,75 @@ const MermaidPreview: FC<{ code: string }> = ({ code }) => {
   );
 };
 
-const MermaidCodemirrorNode: FC<MermaidCodemirrorNodeProps> = ({ className, editor, node }) => {
-  const wrapperRef = useRef<HTMLDivElement>(null);
-  const autoCollapsedRef = useRef(false);
+interface MermaidEnhancedBlockProps {
+  children: ReactNode;
+  code: string;
+}
 
-  useEffect(() => {
-    if (autoCollapsedRef.current) return;
-
-    const timer = window.setTimeout(() => {
-      if (autoCollapsedRef.current) return;
-      const wrapper = wrapperRef.current;
-      if (!wrapper) return;
-
-      const container = wrapper.querySelector<HTMLElement>('.cm-container');
-      const toolbar = wrapper.querySelector<HTMLElement>('.cm-header-toolbar');
-
-      if (toolbar && container && !container.classList.contains('cm-container-collapsed')) {
-        autoCollapsedRef.current = true;
-        toolbar.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-      }
-    }, 60);
-
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, []);
+const MermaidEnhancedBlock: FC<MermaidEnhancedBlockProps> = ({ children, code }) => {
+  const [codeExpanded, setCodeExpanded] = useState(() => !code.trim());
+  const toggleCode = useCallback(() => setCodeExpanded((prev) => !prev), []);
 
   return (
-    <div className="mermaid-codeblock" ref={wrapperRef}>
-      <ReactCodemirrorNode className={className} editor={editor} node={node} />
-      <MermaidPreview code={node.code} />
+    <div className={`mermaid-codeblock ${codeExpanded ? 'is-code-expanded' : 'is-code-collapsed'}`}>
+      <div className="mermaid-codeblock-source">{children}</div>
+      <MermaidPreview code={code} codeExpanded={codeExpanded} onToggleCode={toggleCode} />
     </div>
   );
 };
 
+type WrappedDecorator = ((node: any, editor: any) => any) & { __mermaidWrapped?: boolean };
+interface DecoratorKernel {
+  getDecorator: (name: string) => WrappedDecorator | undefined;
+  registerDecorator: (name: string, decorator: WrappedDecorator) => void;
+  unregisterDecorator: (name: string) => boolean;
+}
+
+const wrapCodemirrorDecorator = (kernel: Partial<DecoratorKernel>) => {
+  const baseDecorator = kernel.getDecorator?.('codemirror');
+  if (!baseDecorator || baseDecorator.__mermaidWrapped) return;
+
+  const wrapped: WrappedDecorator = (node, lexicalEditor) => {
+    const rendered = baseDecorator(node, lexicalEditor);
+    if (!isMermaidLanguage(node?.lang)) {
+      return rendered;
+    }
+    return <MermaidEnhancedBlock code={String(node?.code ?? '')}>{rendered}</MermaidEnhancedBlock>;
+  };
+  wrapped.__mermaidWrapped = true;
+
+  kernel.unregisterDecorator?.('codemirror');
+  kernel.registerDecorator?.('codemirror', wrapped);
+};
+
+class MermaidDecoratorPlugin {
+  static pluginName = 'MermaidDecoratorPlugin';
+
+  constructor(kernel: DecoratorKernel) {
+    wrapCodemirrorDecorator(kernel);
+  }
+
+  onInit() {
+    // Decorator wrapping already happened in constructor right after CodemirrorPlugin.
+  }
+
+  destroy() {
+    // No cleanup required.
+  }
+}
+
 const ReactMermaidCodemirrorPlugin: FC<ReactMermaidCodemirrorPluginProps> = ({ className }) => {
   const [editor] = useLexicalComposerContext();
 
+  // Child `<ReactCodemirrorPlugin />`'s useLayoutEffect registers CodemirrorPlugin first;
+  // registering MermaidDecoratorPlugin right after guarantees its constructor runs
+  // immediately after CodemirrorPlugin registers the `'codemirror'` decorator.
   useLayoutEffect(() => {
-    ensureMermaidMode();
+    editor.registerPlugin(MermaidDecoratorPlugin as any);
+    wrapCodemirrorDecorator(editor as unknown as Partial<DecoratorKernel>);
+  }, [editor]);
 
-    editor.registerPlugin(CodemirrorPlugin, {
-      decorator: (node: CodeMirrorNode, lexicalEditor: LexicalEditor) => {
-        if (isMermaidLanguage(node.lang)) {
-          return <MermaidCodemirrorNode className={className} editor={lexicalEditor} node={node} />;
-        }
-
-        return <ReactCodemirrorNode className={className} editor={lexicalEditor} node={node} />;
-      },
-      theme: className,
-    });
-  }, [className, editor]);
-
-  return null;
+  return <ReactCodemirrorPlugin className={className} />;
 };
 
 ReactMermaidCodemirrorPlugin.displayName = 'ReactMermaidCodemirrorPlugin';
